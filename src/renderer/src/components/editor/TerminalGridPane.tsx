@@ -1,0 +1,1362 @@
+import { memo, useEffect, useRef, useState } from 'react';
+import Editor, { type OnMount } from '@monaco-editor/react';
+import * as monaco from 'monaco-editor';
+import {
+  ExternalLink,
+  Eye,
+  FileCode2,
+  GitCompare,
+  Maximize2,
+  Minimize2,
+  Terminal,
+  X,
+} from 'lucide-react';
+import {
+  useAppStore,
+  type DiffLayoutMode,
+  type DiffScopeMode,
+  type EditorTab,
+  type FileChangeRecord,
+} from '../../store/useAppStore';
+import { useTranslation } from '../../i18n/useTranslation';
+import { computeLineEdits } from '../../lib/diffEngine';
+import { maskCodeSecrets, maskPath } from '../../lib/privacyMask';
+import { playKeyClick } from '../../lib/soundEngine';
+import { calculateTypingRate, MonacoTypingController, SCRAMBLE_GLYPHS } from '../../lib/typingEngine';
+import { getTokenColor, tokenizeLine } from '../../lib/codeHighlighter';
+import { buildSideBySideRows, buildUnifiedDiffRows } from '../../lib/unifiedDiff';
+
+interface TerminalGridPaneProps {
+  tab: EditorTab;
+  displayName?: string;
+  canAnimate: boolean;
+  isMaximized?: boolean;
+  isInViewport?: boolean;
+  inspectedLine?: number | null;
+  xrayHintsByLine?: Record<number, string>;
+  onInspectLine?: (line: number) => void;
+  onFocusPane?: () => void;
+  onToggleMaximize?: () => void;
+  onOpenInReview?: () => void;
+}
+
+interface CodeLineRowProps {
+  line: string;
+  lineNum: number;
+  rawTerminal: boolean;
+  isRemoved: boolean;
+  isAdded: boolean;
+  isCursorLine: boolean;
+  cursorCol: number;
+  scramble: string;
+  isScanLine: boolean;
+  inReadRange: boolean;
+  dimmed: boolean;
+  isInspected?: boolean;
+  xrayHint?: string;
+  onClickLine?: () => void;
+}
+
+const CodeLineRow = memo(function CodeLineRow({
+  line,
+  lineNum,
+  rawTerminal,
+  isRemoved,
+  isAdded,
+  isCursorLine,
+  cursorCol,
+  scramble,
+  isScanLine,
+  inReadRange,
+  dimmed,
+  isInspected = false,
+  xrayHint,
+  onClickLine,
+}: CodeLineRowProps) {
+  const lineClass = isInspected
+    ? 'showcode-xray-inspected-line'
+    : isRemoved
+      ? 'showcode-line-removed'
+      : isScanLine
+        ? 'showcode-read-scan-line'
+        : inReadRange
+          ? 'showcode-read-range-bg'
+          : isAdded
+            ? 'showcode-line-added'
+            : '';
+
+  const beforeCursor = isCursorLine ? line.slice(0, cursorCol) : line;
+  const afterCursor = isCursorLine ? line.slice(cursorCol) : '';
+
+  return (
+    <div
+      data-line-idx={lineNum - 1}
+      onClick={onClickLine}
+      className={`flex min-h-[1.35em] items-start px-1.5 ${onClickLine ? 'cursor-pointer hover:bg-white/[0.04]' : ''} ${lineClass} ${
+        dimmed ? 'showcode-line-dimmed' : ''
+      }`}
+    >
+      {!rawTerminal && (
+        <span
+          className="me-3 w-7 shrink-0 select-none text-right text-[10px]"
+          style={{
+            color: isCursorLine ? 'var(--accent)' : 'var(--text-muted)',
+          }}
+        >
+          {lineNum}
+        </span>
+      )}
+
+      <span
+        className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${
+          isRemoved ? 'showcode-text-removed' : ''
+        }`}
+        style={
+          rawTerminal
+            ? { color: isRemoved ? 'var(--edit-remove)' : 'var(--accent)' }
+            : undefined
+        }
+      >
+        {rawTerminal ? (
+          beforeCursor
+        ) : (
+          tokenizeLine(beforeCursor).map((tok, tIdx) => (
+            <span key={tIdx} style={{ color: getTokenColor(tok.kind) }}>
+              {tok.text}
+            </span>
+          ))
+        )}
+
+        {isCursorLine && (
+          <span className={scramble ? 'showcode-matrix-head' : 'showcode-ai-caret'}>
+            {scramble || '\u200B'}
+          </span>
+        )}
+
+        {isCursorLine &&
+          afterCursor.length > 0 &&
+          (rawTerminal
+            ? afterCursor
+            : tokenizeLine(afterCursor).map((tok, tIdx) => (
+                <span key={`a_${tIdx}`} style={{ color: getTokenColor(tok.kind) }}>
+                  {tok.text}
+                </span>
+              )))}
+
+        {xrayHint && (
+          <span className="showcode-xray-hint select-none">
+            {'   ← '}
+            {xrayHint}
+          </span>
+        )}
+      </span>
+    </div>
+  );
+});
+
+interface TextRenderState {
+  lines: string[];
+  cursorLine: number; // 0-based
+  cursorCol: number;
+  scramble: string;
+  removedLines: Set<number>;
+  addedLines: Set<number>;
+  readRange: { start: number; end: number; scanLine: number } | null;
+}
+
+function normalizeNewlines(text: string): string {
+  return text.includes('\r') ? text.replace(/\r\n/g, '\n') : text;
+}
+
+function getOrCreateGridModel(
+  filePath: string,
+  language: string,
+  initialValue: string
+): monaco.editor.ITextModel {
+  const uri = monaco.Uri.parse(`showcode-grid:///${encodeURIComponent(filePath)}`);
+  const existing = monaco.editor.getModel(uri);
+  if (existing) {
+    if (existing.getLanguageId() !== language) {
+      monaco.editor.setModelLanguage(existing, language);
+    }
+    return existing;
+  }
+  return monaco.editor.createModel(initialValue, language, uri);
+}
+
+/**
+ * Text/Terminal-style 60fps animator for 'terminal-frame' & 'raw-terminal' grid tiles.
+ */
+function TextGridBody({
+  tab,
+  canAnimate,
+  rawTerminal,
+  inspectedLine,
+  xrayHintsByLine,
+  onInspectLine,
+}: {
+  tab: EditorTab;
+  canAnimate: boolean;
+  rawTerminal: boolean;
+  inspectedLine?: number | null;
+  xrayHintsByLine?: Record<number, string>;
+  onInspectLine?: (line: number) => void;
+}) {
+  const settings = useAppStore((s) => s.settings);
+  const consumeTabJob = useAppStore((s) => s.consumeTabJob);
+  const privacy = settings.studio.privacyMasking;
+  const focusDimming = settings.studio.focusDimming;
+
+  const [renderState, setRenderState] = useState<TextRenderState>(() => {
+    const initial = normalizeNewlines(maskCodeSecrets(tab.renderedContent, privacy));
+    return {
+      lines: initial.length > 0 ? initial.split('\n') : [''],
+      cursorLine: -1,
+      cursorCol: 0,
+      scramble: '',
+      removedLines: new Set(),
+      addedLines: new Set(),
+      readRange: null,
+    };
+  });
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const lastScrolledLineRef = useRef<number>(-1);
+  const runningJobIdRef = useRef<string | null>(null);
+  const headJob = tab.animationQueue[0] ?? null;
+
+  // Sync settled content when idle or when privacyMasking toggles
+  useEffect(() => {
+    if (headJob) return;
+    const text = normalizeNewlines(maskCodeSecrets(tab.renderedContent, privacy));
+    setRenderState({
+      lines: text.length > 0 ? text.split('\n') : [''],
+      cursorLine: -1,
+      cursorCol: 0,
+      scramble: '',
+      removedLines: new Set(),
+      addedLines: new Set(),
+      readRange: null,
+    });
+  }, [tab.renderedContent, privacy, headJob]);
+
+  // Auto-scroll ONLY when the active line number changes (never on every char tick)
+  const targetScrollLine =
+    renderState.cursorLine >= 0
+      ? renderState.cursorLine
+      : renderState.readRange
+        ? renderState.readRange.scanLine - 1
+        : -1;
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || targetScrollLine < 0) return;
+    if (lastScrolledLineRef.current === targetScrollLine) return;
+    lastScrolledLineRef.current = targetScrollLine;
+    const lineEl = el.querySelector<HTMLElement>(
+      `[data-line-idx="${targetScrollLine}"]`
+    );
+    lineEl?.scrollIntoView({ block: 'nearest' });
+  }, [targetScrollLine]);
+
+  // Run head animation job if allowed by concurrency mode
+  useEffect(() => {
+    if (!headJob || !canAnimate) return;
+    if (runningJobIdRef.current === headJob.id) return;
+    runningJobIdRef.current = headJob.id;
+
+    let cancelled = false;
+    const job = headJob;
+    const queuedRemaining = Math.max(0, tab.animationQueue.length - 1);
+
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const nextFrame = () =>
+      new Promise<number>((resolve) => requestAnimationFrame((ts) => resolve(ts)));
+
+    const typeIntoLines = async (
+      workingLines: string[],
+      insertAtLineIdx: number,
+      text: string,
+      anchorLineIdx: number,
+      removedSet: Set<number>
+    ): Promise<void> => {
+      if (text.length === 0) return;
+      let curLine = insertAtLineIdx;
+      let curCol = 0;
+      let offset = 0;
+      let carry = 0;
+      let lastTs = await nextFrame();
+
+      while (!cancelled && offset < text.length) {
+        const now = await nextFrame();
+        if (cancelled) return;
+        const dtSec = Math.min(0.06, Math.max(0.008, (now - lastTs) / 1000));
+        lastTs = now;
+
+        const curSettings = useAppStore.getState().settings;
+        const rate = calculateTypingRate({
+          totalChars: text.length,
+          queuedJobs: queuedRemaining,
+          animationSpeed: curSettings.animationSpeed,
+          speedStrategy: curSettings.speedStrategy,
+          hackerEnabled: curSettings.hackerMode.enabled,
+        });
+
+        let chunk: string;
+        if (rate.instant) {
+          chunk = text.slice(offset);
+          offset = text.length;
+        } else {
+          const jitter = curSettings.hackerMode.enabled
+            ? 0.85 + Math.random() * 0.35
+            : 1;
+          carry += rate.charsPerSecond * jitter * dtSec;
+          const emit = Math.max(1, Math.floor(carry));
+          carry = Math.max(0, carry - emit);
+          const nextOffset = Math.min(text.length, offset + emit);
+          chunk = text.slice(offset, nextOffset);
+          offset = nextOffset;
+        }
+
+        const parts = chunk.split('\n');
+        const currentLineStr = workingLines[curLine] ?? '';
+        workingLines[curLine] =
+          currentLineStr.slice(0, curCol) + parts[0] + currentLineStr.slice(curCol);
+
+        if (parts.length > 1) {
+          const tail = workingLines[curLine].slice(curCol + parts[0].length);
+          workingLines[curLine] = workingLines[curLine].slice(0, curCol + parts[0].length);
+          const midLines = parts.slice(1);
+          midLines[midLines.length - 1] += tail;
+          workingLines.splice(curLine + 1, 0, ...midLines);
+          curLine += parts.length - 1;
+          curCol = parts[parts.length - 1].length;
+        } else {
+          curCol += parts[0].length;
+        }
+
+        const added = new Set<number>();
+        for (let l = anchorLineIdx; l <= curLine; l += 1) {
+          added.add(l);
+        }
+
+        const scramble =
+          curSettings.hackerMode.enabled &&
+          curSettings.hackerMode.matrixScramble &&
+          offset < text.length
+            ? SCRAMBLE_GLYPHS[Math.floor(Math.random() * SCRAMBLE_GLYPHS.length)] +
+              SCRAMBLE_GLYPHS[Math.floor(Math.random() * SCRAMBLE_GLYPHS.length)]
+            : '';
+
+        if (curSettings.audio.enabled) {
+          playKeyClick(curSettings.audio.volume, curSettings.hackerMode.enabled);
+        }
+
+        setRenderState({
+          lines: [...workingLines],
+          cursorLine: curLine,
+          cursorCol: curCol,
+          scramble,
+          removedLines: new Set(removedSet),
+          addedLines: added,
+          readRange: null,
+        });
+      }
+    };
+
+    const run = async (): Promise<string> => {
+      const curSettings = useAppStore.getState().settings;
+      const mask = curSettings.studio.privacyMasking;
+
+      if (job.kind === 'read-scan') {
+        const base = normalizeNewlines(maskCodeSecrets(tab.renderedContent, mask));
+        const lines = base.length > 0 ? base.split('\n') : [''];
+        const start = Math.min(Math.max(1, job.lineStart), lines.length);
+        const end = Math.min(Math.max(start, job.lineEnd), lines.length);
+
+        if (curSettings.animationSpeed === 0) {
+          setRenderState({
+            lines,
+            cursorLine: -1,
+            cursorCol: 0,
+            scramble: '',
+            removedLines: new Set(),
+            addedLines: new Set(),
+            readRange: { start, end, scanLine: start },
+          });
+          await sleep(260);
+        } else {
+          const span = Math.max(1, end - start + 1);
+          const totalMs =
+            Math.min(1500, Math.max(420, span * (curSettings.hackerMode.enabled ? 45 : 95))) /
+            Math.max(0.5, curSettings.animationSpeed);
+          const started = performance.now();
+          while (!cancelled) {
+            const progress = Math.min(1, (performance.now() - started) / totalMs);
+            const scanLine = Math.min(
+              end,
+              start + Math.floor(progress * (span - 0.001))
+            );
+            setRenderState({
+              lines,
+              cursorLine: -1,
+              cursorCol: 0,
+              scramble: '',
+              removedLines: new Set(),
+              addedLines: new Set(),
+              readRange: { start, end, scanLine },
+            });
+            if (progress >= 1) break;
+            await nextFrame();
+          }
+          await sleep(220);
+        }
+        return base;
+      }
+
+      if (job.kind === 'stream-open') {
+        const target = normalizeNewlines(maskCodeSecrets(job.targetContent, mask));
+        const targetLines = target.split('\n');
+        if (curSettings.animationSpeed === 0) {
+          return target;
+        }
+        const budgetMs =
+          (curSettings.hackerMode.enabled ? 900 : 1400) /
+          Math.max(0.5, curSettings.animationSpeed);
+        const started = performance.now();
+        let written = 0;
+        while (!cancelled && written < targetLines.length) {
+          const progress = Math.min(1, (performance.now() - started) / budgetMs);
+          written = Math.min(
+            targetLines.length,
+            Math.max(written + 1, Math.ceil(progress * targetLines.length))
+          );
+          const slice = targetLines.slice(0, written);
+          setRenderState({
+            lines: slice,
+            cursorLine: slice.length - 1,
+            cursorCol: slice[slice.length - 1]?.length ?? 0,
+            scramble: '',
+            removedLines: new Set(),
+            addedLines: new Set(),
+            readRange: null,
+          });
+          if (written >= targetLines.length) break;
+          await nextFrame();
+        }
+        return target;
+      }
+
+      if (job.kind === 'create-type') {
+        const target = normalizeNewlines(maskCodeSecrets(job.targetContent, mask));
+        if (curSettings.animationSpeed === 0) return target;
+        const working = [''];
+        await typeIntoLines(working, 0, target, 0, new Set());
+        return target;
+      }
+
+      // edit-diff
+      const oldText = normalizeNewlines(maskCodeSecrets(job.oldContent, mask));
+      const newText = normalizeNewlines(maskCodeSecrets(job.newContent, mask));
+      if (curSettings.animationSpeed === 0) return newText;
+
+      const ops = computeLineEdits(oldText, newText);
+      const working = oldText.length > 0 ? oldText.split('\n') : [''];
+      let delta = 0;
+
+      for (const op of ops) {
+        if (cancelled) return working.join('\n');
+        const startIdx = Math.max(0, op.startLine - 1 + delta);
+        const style = useAppStore.getState().settings.editReplaceStyle;
+        const hackerOn = useAppStore.getState().settings.hackerMode.enabled;
+        const removedCount = op.removedLines.length;
+        const addedCount = op.addedLines.length;
+
+        if (style === 'inline-diff-then-fade' && removedCount > 0 && addedCount > 0) {
+          const remSet = new Set<number>();
+          for (let i = 0; i < removedCount; i += 1) remSet.add(startIdx + i);
+
+          const insertIdx = startIdx + removedCount;
+          working.splice(insertIdx, 0, '');
+          await typeIntoLines(
+            working,
+            insertIdx,
+            op.addedLines.join('\n'),
+            insertIdx,
+            remSet
+          );
+          if (cancelled) return working.join('\n');
+          await sleep(hackerOn ? 450 : 1000);
+          if (cancelled) return working.join('\n');
+          working.splice(startIdx, removedCount);
+        } else {
+          if (removedCount > 0) {
+            if (style === 'strike-then-type' || style === 'inline-diff-then-fade') {
+              const remSet = new Set<number>();
+              for (let i = 0; i < removedCount; i += 1) remSet.add(startIdx + i);
+              setRenderState({
+                lines: [...working],
+                cursorLine: startIdx,
+                cursorCol: 0,
+                scramble: '',
+                removedLines: remSet,
+                addedLines: new Set(),
+                readRange: null,
+              });
+              await sleep(hackerOn ? 110 : 280);
+              if (cancelled) return working.join('\n');
+            }
+            working.splice(startIdx, removedCount);
+          }
+
+          if (addedCount > 0) {
+            if (working.length === 0) {
+              working.push('');
+            } else {
+              working.splice(startIdx, 0, '');
+            }
+            await typeIntoLines(
+              working,
+              startIdx,
+              op.addedLines.join('\n'),
+              startIdx,
+              new Set()
+            );
+            if (cancelled) return working.join('\n');
+          }
+        }
+
+        delta += addedCount - removedCount;
+      }
+
+      return newText;
+    };
+
+    run().then((settled) => {
+      if (cancelled) return;
+      runningJobIdRef.current = null;
+      consumeTabJob(tab.id, job.id, settled);
+    });
+
+    return () => {
+      cancelled = true;
+      if (runningJobIdRef.current === job.id) {
+        runningJobIdRef.current = null;
+      }
+    };
+  }, [tab.id, headJob?.id, canAnimate, consumeTabJob]);
+
+  return (
+    <div
+      ref={scrollRef}
+      dir="ltr"
+      className="flex-1 overflow-auto p-2.5 font-mono leading-relaxed"
+      style={{
+        backgroundColor: rawTerminal ? 'var(--bg-app)' : 'var(--bg-editor)',
+        fontSize: `${Math.max(11, settings.fontSize - 1)}px`,
+        fontFamily: `'${settings.fontFamily}', Consolas, monospace`,
+      }}
+    >
+      {rawTerminal && (
+        <div
+          className="mb-1.5 text-[11px] opacity-75 hacker-phosphor"
+          style={{ color: 'var(--accent)' }}
+        >
+          $ stream --follow {maskPath(tab.filePath, privacy)}
+        </div>
+      )}
+
+      {(() => {
+        const isAnimatingWindow = renderState.lines.length > 260 && headJob !== null;
+        const focusIdx = targetScrollLine >= 0 ? targetScrollLine : 0;
+        const startIdx = isAnimatingWindow ? Math.max(0, focusIdx - 110) : 0;
+        const endIdx = isAnimatingWindow
+          ? Math.min(renderState.lines.length, focusIdx + 111)
+          : renderState.lines.length;
+        const slice =
+          startIdx === 0 && endIdx === renderState.lines.length
+            ? renderState.lines
+            : renderState.lines.slice(startIdx, endIdx);
+        const hiddenBelow = renderState.lines.length - endIdx;
+
+        return (
+          <>
+            {startIdx > 0 && (
+              <div
+                className="px-1.5 py-0.5 text-[10px] opacity-55 select-none"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                ··· {startIdx} lines above ···
+              </div>
+            )}
+            {slice.map((line, relIdx) => {
+              const absIdx = startIdx + relIdx;
+              const lineNum = absIdx + 1;
+              const isRemoved = renderState.removedLines.has(absIdx);
+              const isAdded = renderState.addedLines.has(absIdx);
+              const isCursorLine = renderState.cursorLine === absIdx;
+              const isScanLine = renderState.readRange?.scanLine === lineNum;
+              const inReadRange =
+                renderState.readRange !== null &&
+                lineNum >= renderState.readRange.start &&
+                lineNum <= renderState.readRange.end;
+
+              const isFocused =
+                isCursorLine ||
+                isAdded ||
+                isRemoved ||
+                isScanLine ||
+                inReadRange ||
+                (renderState.cursorLine >= 0 && Math.abs(absIdx - renderState.cursorLine) <= 2);
+
+              const dimmed =
+                focusDimming &&
+                (renderState.cursorLine >= 0 || renderState.readRange !== null) &&
+                !isFocused;
+
+              return (
+                <CodeLineRow
+                  key={absIdx}
+                  line={line}
+                  lineNum={lineNum}
+                  rawTerminal={rawTerminal}
+                  isRemoved={isRemoved}
+                  isAdded={isAdded}
+                  isCursorLine={isCursorLine}
+                  cursorCol={isCursorLine ? renderState.cursorCol : 0}
+                  scramble={isCursorLine ? renderState.scramble : ''}
+                  isScanLine={isScanLine}
+                  inReadRange={inReadRange}
+                  dimmed={dimmed}
+                  isInspected={inspectedLine === lineNum}
+                  xrayHint={xrayHintsByLine?.[lineNum]}
+                  onClickLine={onInspectLine ? () => onInspectLine(lineNum) : undefined}
+                />
+              );
+            })}
+            {hiddenBelow > 0 && (
+              <div
+                className="px-1.5 py-0.5 text-[10px] opacity-55 select-none"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                ··· {hiddenBelow} lines below ···
+              </div>
+            )}
+          </>
+        );
+      })()}
+    </div>
+  );
+}
+
+/**
+ * Full Monaco Editor instance inside a grid tile when paneStyle === 'monaco-split'.
+ */
+function MonacoGridBody({
+  tab,
+  canAnimate,
+  inspectedLine,
+  xrayHintsByLine,
+  onInspectLine,
+}: {
+  tab: EditorTab;
+  canAnimate: boolean;
+  inspectedLine?: number | null;
+  xrayHintsByLine?: Record<number, string>;
+  onInspectLine?: (line: number) => void;
+}) {
+  const settings = useAppStore((s) => s.settings);
+  const xrayEnabled = useAppStore((s) => s.xrayEnabled);
+  const consumeTabJob = useAppStore((s) => s.consumeTabJob);
+  const [editorReady, setEditorReady] = useState(false);
+  const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+  const controllerRef = useRef<MonacoTypingController | null>(null);
+  const runningJobIdRef = useRef<string | null>(null);
+  const hintsDecorationsRef =
+    useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const inspectedDecorationsRef =
+    useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const mouseDisposablesRef = useRef<monaco.IDisposable[]>([]);
+  const hoverThrottleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onInspectLineRef = useRef(onInspectLine);
+  onInspectLineRef.current = onInspectLine;
+  const hoverLiveRef = useRef(xrayEnabled && settings.xrayHoverEnabled);
+  hoverLiveRef.current = xrayEnabled && settings.xrayHoverEnabled;
+
+  const headJob = tab.animationQueue[0] ?? null;
+
+  const handleMount: OnMount = (editor) => {
+    editorRef.current = editor;
+    const ctrl = new MonacoTypingController();
+    ctrl.attach(editor);
+    controllerRef.current = ctrl;
+    hintsDecorationsRef.current = editor.createDecorationsCollection([]);
+    inspectedDecorationsRef.current = editor.createDecorationsCollection([]);
+
+    for (const d of mouseDisposablesRef.current) d.dispose();
+    mouseDisposablesRef.current = [
+      editor.onMouseDown((e) => {
+        const line = e.target.position?.lineNumber;
+        if (!line) return;
+        const targetType = e.target.type;
+        if (
+          targetType === monaco.editor.MouseTargetType.CONTENT_TEXT ||
+          targetType === monaco.editor.MouseTargetType.CONTENT_EMPTY ||
+          targetType === monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS
+        ) {
+          onInspectLineRef.current?.(line);
+        }
+      }),
+      editor.onMouseMove((e) => {
+        if (!hoverLiveRef.current) return;
+        const line = e.target.position?.lineNumber;
+        if (!line || hoverThrottleRef.current) return;
+        hoverThrottleRef.current = setTimeout(() => {
+          hoverThrottleRef.current = null;
+        }, 90);
+        onInspectLineRef.current?.(line);
+      }),
+    ];
+
+    setEditorReady(true);
+  };
+
+  useEffect(() => {
+    const filePath = tab.filePath;
+    return () => {
+      if (hoverThrottleRef.current) {
+        clearTimeout(hoverThrottleRef.current);
+        hoverThrottleRef.current = null;
+      }
+      for (const d of mouseDisposablesRef.current) d.dispose();
+      mouseDisposablesRef.current = [];
+      hintsDecorationsRef.current?.clear();
+      inspectedDecorationsRef.current?.clear();
+      controllerRef.current?.detach();
+      controllerRef.current = null;
+      const editor = editorRef.current;
+      if (editor) {
+        editor.setModel(null);
+        editorRef.current = null;
+      }
+      const uri = monaco.Uri.parse(`showcode-grid:///${encodeURIComponent(filePath)}`);
+      monaco.editor.getModel(uri)?.dispose();
+    };
+  }, [tab.filePath]);
+
+  useEffect(() => {
+    const collection = hintsDecorationsRef.current;
+    const model = editorRef.current?.getModel();
+    if (!collection || !model || !xrayHintsByLine) {
+      collection?.clear();
+      return;
+    }
+    const maxLine = model.getLineCount();
+    const decorations: monaco.editor.IModelDeltaDecoration[] = [];
+    for (const [lineStr, hint] of Object.entries(xrayHintsByLine)) {
+      const lineNum = Number(lineStr);
+      if (!Number.isFinite(lineNum) || lineNum < 1 || lineNum > maxLine || !hint) continue;
+      if (decorations.length >= 120) break;
+      const col = model.getLineMaxColumn(lineNum);
+      decorations.push({
+        range: new monaco.Range(lineNum, col, lineNum, col),
+        options: {
+          after: {
+            content: `   ← ${hint}`,
+            inlineClassName: 'showcode-xray-hint',
+          },
+        },
+      });
+    }
+    collection.set(decorations);
+  }, [editorReady, xrayHintsByLine, tab.renderedContent]);
+
+  useEffect(() => {
+    const collection = inspectedDecorationsRef.current;
+    const model = editorRef.current?.getModel();
+    if (!collection || !model || !inspectedLine) {
+      collection?.clear();
+      return;
+    }
+    const clamped = Math.max(1, Math.min(inspectedLine, model.getLineCount()));
+    collection.set([
+      {
+        range: new monaco.Range(clamped, 1, clamped, 1),
+        options: {
+          isWholeLine: true,
+          className: 'showcode-xray-inspected-line',
+        },
+      },
+    ]);
+  }, [editorReady, inspectedLine]);
+
+  useEffect(() => {
+    if (!editorReady || !editorRef.current || !controllerRef.current) return;
+    const editor = editorRef.current;
+    const controller = controllerRef.current;
+
+    const privacy = settings.studio.privacyMasking;
+    const maskedRendered = maskCodeSecrets(tab.renderedContent, privacy);
+    const model = getOrCreateGridModel(tab.filePath, tab.language, maskedRendered);
+
+    if (editor.getModel() !== model) {
+      editor.setModel(model);
+    }
+
+    if (!headJob || !canAnimate) {
+      if (!headJob && model.getValue() !== maskedRendered) {
+        model.setValue(maskedRendered);
+      }
+      return;
+    }
+
+    if (runningJobIdRef.current === headJob.id) return;
+    runningJobIdRef.current = headJob.id;
+
+    if (headJob.kind === 'read-scan' && model.getValue() !== maskedRendered) {
+      model.setValue(maskedRendered);
+    } else if (headJob.kind === 'edit-diff') {
+      const maskedOld = maskCodeSecrets(headJob.oldContent, privacy);
+      if (model.getValue() !== maskedOld) {
+        model.setValue(maskedOld);
+      }
+    }
+
+    let cancelled = false;
+    const queuedRemaining = Math.max(0, tab.animationQueue.length - 1);
+
+    controller
+      .runJob(
+        headJob,
+        queuedRemaining,
+        () => useAppStore.getState().settings,
+        () => true
+      )
+      .then((settled) => {
+        if (cancelled) return;
+        runningJobIdRef.current = null;
+        consumeTabJob(tab.id, headJob.id, settled);
+      });
+
+    return () => {
+      cancelled = true;
+      if (runningJobIdRef.current === headJob.id) {
+        controller.cancel();
+        runningJobIdRef.current = null;
+      }
+    };
+  }, [
+    editorReady,
+    tab.id,
+    tab.language,
+    tab.renderedContent,
+    headJob?.id,
+    canAnimate,
+    settings.studio.privacyMasking,
+    consumeTabJob,
+  ]);
+
+  return (
+    <div dir="ltr" className="min-h-0 flex-1 overflow-hidden">
+      <Editor
+        theme={settings.theme}
+        onMount={handleMount}
+        options={{
+          readOnly: true,
+          domReadOnly: true,
+          fontFamily: `'${settings.fontFamily}', Consolas, monospace`,
+          fontSize: Math.max(11, settings.fontSize - 1),
+          fontLigatures: settings.fontLigatures,
+          smoothScrolling: true,
+          minimap: { enabled: false },
+          scrollBeyondLastLine: false,
+          lineNumbersMinChars: 3,
+          padding: { top: 8, bottom: 8 },
+          automaticLayout: true,
+        }}
+      />
+    </div>
+  );
+}
+
+function PaneDiffBody({
+  change,
+  layout,
+  scope,
+}: {
+  change: FileChangeRecord;
+  layout: DiffLayoutMode;
+  scope: DiffScopeMode;
+}) {
+  const { t } = useTranslation();
+  const settings = useAppStore((s) => s.settings);
+  const privacy = settings.studio.privacyMasking;
+
+  const oldText = maskCodeSecrets(
+    scope === 'last-edit' ? change.lastEditBeforeContent : change.sessionOriginalContent,
+    privacy
+  );
+  const newText = maskCodeSecrets(change.currentContent, privacy);
+
+  const fontStyle = {
+    fontSize: `${Math.max(11, settings.fontSize - 2)}px`,
+    fontFamily: `'${settings.fontFamily}', Consolas, monospace`,
+  };
+
+  if (layout === 'side-by-side') {
+    const pairs = buildSideBySideRows(oldText, newText);
+    return (
+      <div
+        dir="ltr"
+        className="flex min-h-0 flex-1 flex-col overflow-auto font-mono leading-relaxed"
+        style={{ backgroundColor: 'var(--bg-editor)', ...fontStyle }}
+      >
+        <div
+          className="sticky top-0 z-10 grid grid-cols-2 border-b text-[10px] font-semibold uppercase"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border)',
+            color: 'var(--text-muted)',
+          }}
+        >
+          <div className="border-r px-2 py-0.5" style={{ borderColor: 'var(--border)' }}>
+            {t('diffOriginalLabel')}
+          </div>
+          <div className="px-2 py-0.5">{t('diffModifiedLabel')}</div>
+        </div>
+
+        <div className="divide-y divide-transparent">
+          {pairs.map((pair, idx) => (
+            <div key={idx} className="grid grid-cols-2">
+              {/* Left (Old) */}
+              <div
+                className="flex min-w-0 border-r px-1.5"
+                style={{
+                  borderColor: 'var(--border)',
+                  backgroundColor:
+                    pair.left?.kind === 'removed'
+                      ? 'rgba(239, 68, 68, 0.14)'
+                      : 'transparent',
+                }}
+              >
+                <span
+                  className="me-2 w-6 shrink-0 select-none text-right text-[10px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {pair.left?.oldLineNum ?? ''}
+                </span>
+                <span
+                  className="min-w-0 flex-1 whitespace-pre-wrap break-words"
+                  style={{
+                    color:
+                      pair.left?.kind === 'removed'
+                        ? 'var(--edit-remove)'
+                        : 'var(--text-secondary)',
+                  }}
+                >
+                  {pair.left ? `${pair.left.kind === 'removed' ? '- ' : '  '}${pair.left.text}` : ''}
+                </span>
+              </div>
+
+              {/* Right (New) */}
+              <div
+                className="flex min-w-0 px-1.5"
+                style={{
+                  backgroundColor:
+                    pair.right?.kind === 'added'
+                      ? 'rgba(16, 185, 129, 0.14)'
+                      : 'transparent',
+                }}
+              >
+                <span
+                  className="me-2 w-6 shrink-0 select-none text-right text-[10px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {pair.right?.newLineNum ?? ''}
+                </span>
+                <span
+                  className="min-w-0 flex-1 whitespace-pre-wrap break-words"
+                  style={{
+                    color:
+                      pair.right?.kind === 'added'
+                        ? 'var(--edit-add)'
+                        : 'var(--text-primary)',
+                  }}
+                >
+                  {pair.right ? `${pair.right.kind === 'added' ? '+ ' : '  '}${pair.right.text}` : ''}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const rows = buildUnifiedDiffRows(oldText, newText);
+  return (
+    <div
+      dir="ltr"
+      className="min-h-0 flex-1 overflow-auto p-1.5 font-mono leading-relaxed"
+      style={{ backgroundColor: 'var(--bg-editor)', ...fontStyle }}
+    >
+      {rows.map((row, idx) => {
+        const bg =
+          row.kind === 'removed'
+            ? 'rgba(239, 68, 68, 0.15)'
+            : row.kind === 'added'
+              ? 'rgba(16, 185, 129, 0.14)'
+              : 'transparent';
+        const fg =
+          row.kind === 'removed'
+            ? 'var(--edit-remove)'
+            : row.kind === 'added'
+              ? 'var(--edit-add)'
+              : 'var(--text-primary)';
+        const prefix = row.kind === 'removed' ? '-' : row.kind === 'added' ? '+' : ' ';
+
+        return (
+          <div
+            key={idx}
+            className="flex items-start px-1.5"
+            style={{ backgroundColor: bg }}
+          >
+            <span
+              className="w-6 shrink-0 select-none text-right text-[10px]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              {row.oldLineNum ?? ''}
+            </span>
+            <span
+              className="me-2 w-6 shrink-0 select-none text-right text-[10px]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              {row.newLineNum ?? ''}
+            </span>
+            <span className="me-1.5 select-none font-bold" style={{ color: fg }}>
+              {prefix}
+            </span>
+            <span
+              className="min-w-0 flex-1 whitespace-pre-wrap break-words"
+              style={{ color: fg }}
+            >
+              {row.text}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * Ultra-lightweight preview body for offscreen grid tiles when 50-100+ files are open.
+ * Avoids mounting Monaco editors or heavy token spans until scrolled into view or clicked.
+ */
+function LightweightOffscreenBody({
+  tab,
+  canAnimate,
+  rawTerminal,
+}: {
+  tab: EditorTab;
+  canAnimate: boolean;
+  rawTerminal: boolean;
+}) {
+  const settings = useAppStore((s) => s.settings);
+  const consumeTabJob = useAppStore((s) => s.consumeTabJob);
+  const privacy = settings.studio.privacyMasking;
+  const headJob = tab.animationQueue[0] ?? null;
+
+  useEffect(() => {
+    if (!headJob || !canAnimate) return;
+    const settled =
+      headJob.kind === 'edit-diff'
+        ? headJob.newContent
+        : headJob.kind === 'create-type' || headJob.kind === 'stream-open'
+          ? headJob.targetContent
+          : tab.renderedContent;
+    consumeTabJob(tab.id, headJob.id, settled);
+  }, [tab.id, tab.renderedContent, headJob?.id, canAnimate, consumeTabJob]);
+
+  const masked = normalizeNewlines(maskCodeSecrets(tab.renderedContent, privacy));
+  const allLines = masked.length > 0 ? masked.split('\n') : [''];
+  const previewText = allLines.slice(0, 24).join('\n');
+
+  return (
+    <div
+      dir="ltr"
+      className="min-h-0 flex-1 overflow-hidden p-2.5 font-mono leading-relaxed"
+      style={{
+        backgroundColor: rawTerminal ? 'var(--bg-app)' : 'var(--bg-editor)',
+        fontSize: `${Math.max(11, settings.fontSize - 1)}px`,
+        fontFamily: `'${settings.fontFamily}', Consolas, monospace`,
+        color: rawTerminal ? 'var(--accent)' : 'var(--text-secondary)',
+      }}
+    >
+      <pre className="m-0 whitespace-pre-wrap break-words font-inherit opacity-85">
+        {previewText}
+      </pre>
+      {allLines.length > 24 && (
+        <div
+          className="mt-1.5 text-[10px] opacity-55 select-none"
+          style={{ color: 'var(--text-muted)' }}
+        >
+          ··· {allLines.length} lines total ···
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function TerminalGridPane({
+  tab,
+  displayName,
+  canAnimate,
+  isMaximized = false,
+  isInViewport = true,
+  inspectedLine = null,
+  xrayHintsByLine,
+  onInspectLine,
+  onFocusPane,
+  onToggleMaximize,
+  onOpenInReview,
+}: TerminalGridPaneProps) {
+  const { t } = useTranslation();
+  const paneStyle = useAppStore((s) => s.settings.terminalGrid.paneStyle);
+  const privacy = useAppStore((s) => s.settings.studio.privacyMasking);
+  const closeTab = useAppStore((s) => s.closeTab);
+  const change = useAppStore((s) => s.fileChanges[tab.filePath]);
+  const globalDiffLayout = useAppStore((s) => s.diffLayout);
+  const globalDiffScope = useAppStore((s) => s.diffScope);
+
+  const [showDiff, setShowDiff] = useState(false);
+  const [localLayout, setLocalLayout] = useState<DiffLayoutMode>(globalDiffLayout);
+  const [localScope, setLocalScope] = useState<DiffScopeMode>(globalDiffScope);
+
+  const isBusy = tab.animationQueue.length > 0;
+  const isEdit = tab.mode === 'edit';
+  const isRaw = paneStyle === 'raw-terminal';
+
+  return (
+    <div
+      data-pane-id={tab.id}
+      onMouseDown={onFocusPane}
+      className="flex min-h-0 flex-col overflow-hidden rounded-xl border transition-colors duration-150"
+      style={{
+        backgroundColor: isRaw ? 'var(--bg-app)' : 'var(--bg-surface)',
+        borderColor: isBusy ? 'var(--accent)' : 'var(--border)',
+        boxShadow: isBusy ? '0 0 18px var(--accent-glow)' : 'none',
+        ...(!isMaximized
+          ? {
+              contentVisibility: 'auto' as const,
+              containIntrinsicSize: 'auto 270px',
+            }
+          : {}),
+      }}
+    >
+      {/* Pane Header (double-click to Maximize/Restore) */}
+      <div
+        dir="ltr"
+        onDoubleClick={onToggleMaximize}
+        className="flex h-7 shrink-0 items-center justify-between gap-1.5 border-b px-2 font-mono text-[11px]"
+        style={{
+          backgroundColor: isRaw ? 'var(--bg-app)' : 'var(--bg-elevated)',
+          borderColor: 'var(--border)',
+        }}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          {isRaw ? (
+            <Terminal className="h-3 w-3 shrink-0" style={{ color: 'var(--accent)' }} />
+          ) : isEdit ? (
+            <FileCode2 className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--edit-add)' }} />
+          ) : (
+            <Eye className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--read-glow)' }} />
+          )}
+          <span
+            className="truncate font-semibold"
+            style={{ color: isRaw ? 'var(--accent)' : 'var(--text-primary)' }}
+            title={maskPath(tab.filePath, privacy)}
+          >
+            {isRaw ? `[${displayName ?? tab.fileName}]` : displayName ?? tab.fileName}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {isBusy && (
+            <span
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
+              style={{
+                backgroundColor: 'var(--accent-glow)',
+                color: 'var(--accent)',
+              }}
+            >
+              <span
+                className="h-1.5 w-1.5 rounded-full live-dot-pulse"
+                style={{ backgroundColor: 'var(--accent)' }}
+              />
+              {canAnimate ? t('liveBadge') : 'QUEUED'}
+            </span>
+          )}
+
+          {isEdit && (tab.linesAdded > 0 || tab.linesRemoved > 0) && (
+            <span className="flex items-center gap-1 text-[10px]">
+              <span style={{ color: 'var(--edit-add)' }}>+{tab.linesAdded}</span>
+              <span style={{ color: 'var(--edit-remove)' }}>-{tab.linesRemoved}</span>
+            </span>
+          )}
+
+          {change && (
+            <button
+              type="button"
+              onClick={() => setShowDiff((prev) => !prev)}
+              className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold transition-colors"
+              style={{
+                backgroundColor: showDiff ? 'var(--accent)' : 'var(--bg-surface)',
+                borderColor: showDiff ? 'var(--accent)' : 'var(--border)',
+                color: showDiff ? '#ffffff' : 'var(--text-primary)',
+              }}
+              title={t('diffToggle')}
+            >
+              <GitCompare className="h-2.5 w-2.5" />
+              <span>{showDiff ? t('diffLiveView') : t('diffToggle')}</span>
+            </button>
+          )}
+
+          {onOpenInReview && (
+            <button
+              type="button"
+              onClick={onOpenInReview}
+              className="rounded p-0.5 opacity-65 transition-opacity hover:opacity-100"
+              title={t('openInReviewTooltip')}
+              aria-label={t('openInReviewTooltip')}
+            >
+              <ExternalLink className="h-3 w-3" />
+            </button>
+          )}
+
+          {onToggleMaximize && (
+            <button
+              type="button"
+              onClick={onToggleMaximize}
+              className="rounded p-0.5 opacity-65 transition-opacity hover:opacity-100"
+              title={isMaximized ? t('paneRestoreTooltip') : t('paneMaximizeTooltip')}
+              aria-label={isMaximized ? t('paneRestoreTooltip') : t('paneMaximizeTooltip')}
+            >
+              {isMaximized ? (
+                <Minimize2 className="h-3 w-3" style={{ color: 'var(--accent)' }} />
+              ) : (
+                <Maximize2 className="h-3 w-3" />
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => closeTab(tab.id)}
+            className="rounded p-0.5 opacity-60 transition-opacity hover:opacity-100"
+            aria-label={`Close ${tab.fileName}`}
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+
+      {/* Diff Sub-Toolbar inside tile when Diff is active */}
+      {showDiff && change && (
+        <div
+          dir="ltr"
+          className="flex shrink-0 items-center justify-between gap-2 border-b px-2 py-1 font-mono text-[10px]"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border)',
+          }}
+        >
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setLocalLayout('side-by-side')}
+              className="rounded px-1.5 py-0.5 font-semibold"
+              style={{
+                backgroundColor:
+                  localLayout === 'side-by-side' ? 'var(--accent)' : 'transparent',
+                color:
+                  localLayout === 'side-by-side' ? '#ffffff' : 'var(--text-secondary)',
+              }}
+            >
+              {t('diffSideBySide')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLocalLayout('inline')}
+              className="rounded px-1.5 py-0.5 font-semibold"
+              style={{
+                backgroundColor:
+                  localLayout === 'inline' ? 'var(--accent)' : 'transparent',
+                color: localLayout === 'inline' ? '#ffffff' : 'var(--text-secondary)',
+              }}
+            >
+              {t('diffInline')}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setLocalScope('session')}
+              className="rounded px-1.5 py-0.5 font-semibold"
+              style={{
+                backgroundColor:
+                  localScope === 'session' ? 'var(--accent)' : 'transparent',
+                color: localScope === 'session' ? '#ffffff' : 'var(--text-secondary)',
+              }}
+            >
+              {t('diffScopeSession')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLocalScope('last-edit')}
+              className="rounded px-1.5 py-0.5 font-semibold"
+              style={{
+                backgroundColor:
+                  localScope === 'last-edit' ? 'var(--accent)' : 'transparent',
+                color:
+                  localScope === 'last-edit' ? '#ffffff' : 'var(--text-secondary)',
+              }}
+            >
+              {t('diffScopeLastEdit')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Pane Body */}
+      {showDiff && change ? (
+        <PaneDiffBody change={change} layout={localLayout} scope={localScope} />
+      ) : !isInViewport && !isMaximized ? (
+        <LightweightOffscreenBody
+          tab={tab}
+          canAnimate={canAnimate}
+          rawTerminal={isRaw}
+        />
+      ) : paneStyle === 'monaco-split' ? (
+        <MonacoGridBody
+          tab={tab}
+          canAnimate={canAnimate}
+          inspectedLine={inspectedLine}
+          xrayHintsByLine={xrayHintsByLine}
+          onInspectLine={onInspectLine}
+        />
+      ) : (
+        <TextGridBody
+          tab={tab}
+          canAnimate={canAnimate}
+          rawTerminal={isRaw}
+          inspectedLine={inspectedLine}
+          xrayHintsByLine={xrayHintsByLine}
+          onInspectLine={onInspectLine}
+        />
+      )}
+    </div>
+  );
+}

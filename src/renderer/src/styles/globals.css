@@ -1,0 +1,196 @@
+@import "tailwindcss";
+
+:root {
+  --bg-app: #090b10;
+  --bg-surface: #0f131c;
+  --bg-elevated: #161b26;
+  --bg-editor: #0b0e14;
+  --border: #1e2534;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --accent: #6366f1;
+  --accent-glow: rgba(99, 102, 241, 0.35);
+  --read-glow: #06b6d4;
+  --edit-add: #10b981;
+  --edit-remove: #ef4444;
+  --gradient-from: #312e81;
+  --gradient-to: #0f172a;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Hacker Terminal CRT Scanlines */
+html[data-scanlines='true'] .hacker-scanlines {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0) 2px,
+    rgba(0, 0, 0, 0.24) 3px,
+    rgba(0, 0, 0, 0.24) 4px
+  );
+  pointer-events: none;
+}
+
+html[data-hacker='true'] .hacker-phosphor {
+  text-shadow: 0 0 8px var(--accent-glow);
+}
+
+html[data-hacker='true'] .hacker-border-glow {
+  box-shadow: inset 0 0 12px var(--accent-glow);
+}
+
+@keyframes pulseGlow {
+  0%, 100% {
+    opacity: 0.75;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+.live-dot-pulse {
+  animation: pulseGlow 1.6s ease-in-out infinite;
+}
+
+@keyframes cascadeScroll {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.hacker-cascade-track {
+  display: flex;
+  width: max-content;
+  animation: cascadeScroll 22s linear infinite;
+}
+
+/* Live Typing & Reading Scanner Monaco Decorations */
+.showcode-line-removed {
+  background-color: rgba(239, 68, 68, 0.16) !important;
+  border-left: 3px solid var(--edit-remove);
+}
+
+.showcode-text-removed {
+  text-decoration: line-through;
+  opacity: 0.72;
+  color: var(--edit-remove) !important;
+}
+
+.showcode-line-added {
+  background-color: rgba(16, 185, 129, 0.13) !important;
+  border-left: 3px solid var(--edit-add);
+  transition: background-color 0.4s ease;
+}
+
+.showcode-read-range-bg {
+  background-color: rgba(6, 182, 212, 0.08) !important;
+}
+
+.showcode-read-scan-line {
+  background-color: rgba(6, 182, 212, 0.24) !important;
+  border-left: 3px solid var(--read-glow);
+  box-shadow: 0 0 12px rgba(6, 182, 212, 0.35);
+}
+
+.showcode-ai-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.15em;
+  vertical-align: text-bottom;
+  background-color: var(--accent);
+  box-shadow: 0 0 10px var(--accent), 0 0 4px var(--accent);
+  animation: pulseGlow 0.7s ease-in-out infinite;
+}
+
+html[data-hacker-mode='true'] .showcode-ai-caret {
+  width: 8px;
+  opacity: 0.9;
+  border-radius: 1px;
+}
+
+.showcode-matrix-head {
+  display: inline-block;
+  padding: 0 2px;
+  margin-left: 1px;
+  font-weight: 700;
+  color: var(--accent) !important;
+  background-color: var(--accent-glow);
+  text-shadow: 0 0 8px var(--accent);
+  border-radius: 2px;
+}
+
+.showcode-line-dimmed {
+  opacity: 0.25;
+  transition: opacity 0.25s ease;
+}
+
+/* Code X-Ray Inline Annotations & Inspected Line Highlight */
+.showcode-xray-hint {
+  color: var(--text-muted) !important;
+  opacity: 0.78;
+  font-style: italic;
+  font-size: 0.86em;
+  margin-left: 14px;
+  pointer-events: none;
+}
+
+.showcode-xray-symbol-hint {
+  color: var(--read-glow) !important;
+  opacity: 0.82;
+  font-style: italic;
+  font-size: 0.86em;
+  margin-left: 14px;
+  pointer-events: none;
+}
+
+.showcode-xray-inspected-line {
+  background-color: rgba(99, 102, 241, 0.14) !important;
+  border-left: 3px solid var(--accent);
+}
+
+.tab-strip-scroll::-webkit-scrollbar {
+  height: 2px;
+}
