@@ -23,12 +23,11 @@ import {
   Settings,
   Square,
   Copy,
-  Terminal,
   Unlink,
   X,
-  Sparkles,
   Zap,
 } from 'lucide-react';
+import appIconUrl from '../../assets/app-icon.png';
 import type {
   CliAgentId,
   CliToolStatus,
@@ -300,19 +299,13 @@ export function TitleBar() {
       {/* Left: Brand & Workspace Pill */}
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
         <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
-          <div
-            className="relative flex h-6 w-6 shrink-0 items-center justify-center rounded-md border"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              borderColor: 'var(--accent)',
-              boxShadow: '0 0 10px var(--accent-glow)',
-            }}
-          >
-            {currentTheme.isHacker ? (
-              <Terminal className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-            ) : (
-              <Sparkles className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
-            )}
+          <div className="relative flex h-6 w-6 shrink-0 items-center justify-center">
+            <img
+              src={appIconUrl}
+              alt="ShowCode"
+              className="h-6 w-6 rounded-md object-contain"
+              draggable={false}
+            />
             <span
               className={`2xl:hidden absolute -top-0.5 -end-0.5 h-2 w-2 rounded-full border border-[var(--bg-surface)] ${
                 isLive ? 'live-dot-pulse' : ''
