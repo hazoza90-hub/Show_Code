@@ -98,11 +98,11 @@ function createWindow(): void {
   });
 
   mainWindow.on('minimize', () => {
-    void windowDocker.setVisible(false, mainWindow);
+    void windowDocker.handleMainWindowMinimized();
   });
 
   mainWindow.on('restore', () => {
-    void windowDocker.setVisible(true, mainWindow);
+    void windowDocker.handleMainWindowRestored(mainWindow);
   });
 
   mainWindow.on('resize', () => {

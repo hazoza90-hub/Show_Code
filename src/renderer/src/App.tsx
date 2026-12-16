@@ -125,7 +125,13 @@ export function App() {
     if (!settings.agentDock?.openByDefault) return;
 
     const mode = settings.agentDock.activeMode;
-    if (mode === 'claude' || mode === 'codex' || mode === 'agy') {
+    if (
+      mode === 'claude' ||
+      mode === 'codex' ||
+      mode === 'agy' ||
+      mode === 'opencode' ||
+      mode === 'hermes'
+    ) {
       openCliAgent(mode);
       return;
     }
@@ -186,34 +192,6 @@ export function App() {
     }, 4500);
     return () => clearTimeout(timer);
   }, [projectSwitchNotice, dismissProjectSwitchNotice]);
-
-  // Optional auto-connect/open agent on startup (only when enabled in settings)
-  useEffect(() => {
-    if (!settingsLoaded || didAutoConnectRef.current) return;
-    didAutoConnectRef.current = true;
-
-    if (!settings.agentDock?.openByDefault) return;
-
-    const mode = settings.agentDock.activeMode;
-    if (mode === 'claude' || mode === 'codex' || mode === 'agy') {
-      openCliAgent(mode);
-      return;
-    }
-
-    const api = window.showcode;
-    if (!api) return;
-    void api.dockListWindows().then(async (wins) => {
-      const agentWins = wins.filter((w) => w.agentKind !== null);
-      if (agentWins.length === 1) {
-        const nextState = await api.dockAttach({
-          hwnd: agentWins[0].hwnd,
-          side: settings.agentDock.side,
-          ratioPercent: settings.agentDock.splitRatio,
-        });
-        setGuiSplitState(nextState);
-      }
-    });
-  }, [settingsLoaded, settings.agentDock, openCliAgent, setGuiSplitState]);
 
   // Read-only tab auto-close lifecycle (never closes the very last tab back to empty welcome)
   useEffect(() => {

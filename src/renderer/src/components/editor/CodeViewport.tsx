@@ -11,6 +11,7 @@ import {
   Radio,
   RotateCcw,
   ScanSearch,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import type { AgentKind } from '../../../../shared/types/events';
@@ -18,6 +19,7 @@ import type { FileXrayAnalysis } from '../../../../shared/types/ipc';
 import { useAppStore } from '../../store/useAppStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { normalizePathForMatch } from '../../lib/fileLabels';
+import { applyMonacoLiveSpotlightDecorations } from '../../lib/monacoLiveSpotlight';
 import { MonacoTypingController } from '../../lib/typingEngine';
 import { maskCodeSecrets, maskPath } from '../../lib/privacyMask';
 import { AgentLogo, getAgentDisplayName } from '../common/AgentLogo';
@@ -49,6 +51,7 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
   const manualPausedFollow = useAppStore((s) => s.manualPausedFollow);
   const setManualPausedFollow = useAppStore((s) => s.setManualPausedFollow);
   const consumeTabJob = useAppStore((s) => s.consumeTabJob);
+  const clearTabLiveSpotlight = useAppStore((s) => s.clearTabLiveSpotlight);
   const fileChanges = useAppStore((s) => s.fileChanges);
   const diffViewOpen = useAppStore((s) => s.diffViewOpen);
   const diffLayout = useAppStore((s) => s.diffLayout);
@@ -57,6 +60,8 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
   const setDiffLayout = useAppStore((s) => s.setDiffLayout);
   const setDiffScope = useAppStore((s) => s.setDiffScope);
   const openProjectGraph = useAppStore((s) => s.openProjectGraph);
+  const openCodeGuard = useAppStore((s) => s.openCodeGuard);
+  const codeGuardFileIssues = useAppStore((s) => s.codeGuardFileIssues);
   const xrayEnabled = useAppStore((s) => s.xrayEnabled);
   const setXrayEnabled = useAppStore((s) => s.setXrayEnabled);
   const pendingJumpLocation = useAppStore((s) => s.pendingJumpLocation);
@@ -84,6 +89,9 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
     useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const readHighlightDecorationsRef =
     useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const liveSpotlightDecorationsRef =
+    useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const lastSpotlightTickRef = useRef<number>(-1);
   const mouseDisposablesRef = useRef<monaco.IDisposable[]>([]);
   const hoverThrottleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -122,6 +130,7 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
     xrayHintsDecorationsRef.current = editor.createDecorationsCollection([]);
     xrayActiveLineDecorationsRef.current = editor.createDecorationsCollection([]);
     readHighlightDecorationsRef.current = editor.createDecorationsCollection([]);
+    liveSpotlightDecorationsRef.current = editor.createDecorationsCollection([]);
 
     for (const d of mouseDisposablesRef.current) d.dispose();
     mouseDisposablesRef.current = [
@@ -171,6 +180,9 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
       xrayActiveLineDecorationsRef.current = null;
       readHighlightDecorationsRef.current?.clear();
       readHighlightDecorationsRef.current = null;
+      liveSpotlightDecorationsRef.current?.clear();
+      liveSpotlightDecorationsRef.current = null;
+      lastSpotlightTickRef.current = -1;
       for (const d of mouseDisposablesRef.current) d.dispose();
       mouseDisposablesRef.current = [];
       editorRef.current = null;
@@ -196,6 +208,7 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
       xrayHintsDecorationsRef.current?.clear();
       xrayActiveLineDecorationsRef.current?.clear();
       readHighlightDecorationsRef.current?.clear();
+      liveSpotlightDecorationsRef.current?.clear();
       controllerRef.current?.detach();
       controllerRef.current = null;
       editorRef.current = null;
@@ -508,11 +521,77 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
     editorReady,
     activeTab?.id,
     activeTab?.language,
+    activeTab?.renderedContent,
     headJob?.id,
     showDiffEditor,
     paused,
     settings.studio.privacyMasking,
     consumeTabJob,
+  ]);
+
+  // Apply instant 1:1 VS Code live spotlight decorations, smooth scroll, red ghosts (700ms) & idle clear (2000ms)
+  useEffect(() => {
+    const collection = liveSpotlightDecorationsRef.current;
+    const editor = editorRef.current;
+    const spotlight = activeTab?.liveSpotlight ?? null;
+    if (
+      !editorReady ||
+      !editor ||
+      !collection ||
+      !activeTab ||
+      showDiffEditor ||
+      paused ||
+      headJob ||
+      !spotlight
+    ) {
+      collection?.clear();
+      return;
+    }
+
+    const spotlightDimming = settings.vscodeBridge?.spotlightDimming ?? true;
+    const isNewTick = lastSpotlightTickRef.current !== spotlight.tick;
+    lastSpotlightTickRef.current = spotlight.tick;
+
+    const hasGhosts =
+      spotlight.deletedLineGhosts.length > 0 ||
+      spotlight.lineChanges.some((c) => Boolean(c.deletedGhost));
+
+    applyMonacoLiveSpotlightDecorations(editor, collection, spotlight, {
+      spotlightDimming,
+      showDeletedGhosts: hasGhosts,
+      shouldScroll: isNewTick,
+    });
+
+    const ghostTimer = hasGhosts
+      ? setTimeout(() => {
+          applyMonacoLiveSpotlightDecorations(editor, collection, spotlight, {
+            spotlightDimming,
+            showDeletedGhosts: false,
+            shouldScroll: false,
+          });
+        }, 700)
+      : null;
+
+    const tabId = activeTab.id;
+    const tick = spotlight.tick;
+    const idleTimer = setTimeout(() => {
+      clearTabLiveSpotlight(tabId, tick);
+    }, 2000);
+
+    return () => {
+      if (ghostTimer) clearTimeout(ghostTimer);
+      clearTimeout(idleTimer);
+    };
+  }, [
+    editorReady,
+    activeTab?.id,
+    activeTab?.renderedContent,
+    activeTab?.liveSpotlight?.tick,
+    headJob?.id,
+    showDiffEditor,
+    paused,
+    settings.vscodeBridge?.spotlightDimming,
+    clearTabLiveSpotlight,
   ]);
 
   const handlePickFolder = async () => {
@@ -821,6 +900,38 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
           >
             <Network className="h-3 w-3" style={{ color: 'var(--accent)' }} />
           </button>
+
+          {(() => {
+            const tabIssues =
+              codeGuardFileIssues[normalizePathForMatch(activeTab.filePath)] ?? [];
+            const hasErr = tabIssues.some((i) => i.severity === 'error');
+            return (
+              <button
+                type="button"
+                onClick={() => openCodeGuard(activeTab.filePath)}
+                className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold transition-colors hover:opacity-90"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor:
+                    tabIssues.length > 0
+                      ? hasErr
+                        ? 'var(--edit-remove)'
+                        : '#f59e0b'
+                      : 'var(--border)',
+                  color:
+                    tabIssues.length > 0
+                      ? hasErr
+                        ? 'var(--edit-remove)'
+                        : '#f59e0b'
+                      : 'var(--text-secondary)',
+                }}
+                title={t('codeGuardTooltip')}
+              >
+                <ShieldCheck className="h-3 w-3" style={{ color: tabIssues.length > 0 ? (hasErr ? 'var(--edit-remove)' : '#f59e0b') : 'var(--accent)' }} />
+                {tabIssues.length > 0 && <span className="font-mono">{tabIssues.length}</span>}
+              </button>
+            );
+          })()}
 
           <button
             type="button"

@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import * as monaco from 'monaco-editor';
 import {
@@ -8,6 +8,7 @@ import {
   GitCompare,
   Maximize2,
   Minimize2,
+  ShieldAlert,
   Terminal,
   X,
 } from 'lucide-react';
@@ -20,10 +21,13 @@ import {
 } from '../../store/useAppStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { computeLineEdits } from '../../lib/diffEngine';
+import { normalizePathForMatch } from '../../lib/fileLabels';
 import { maskCodeSecrets, maskPath } from '../../lib/privacyMask';
 import { playKeyClick } from '../../lib/soundEngine';
 import { calculateTypingRate, MonacoTypingController, SCRAMBLE_GLYPHS } from '../../lib/typingEngine';
 import { getTokenColor, tokenizeLine } from '../../lib/codeHighlighter';
+import type { LiveInlineChange } from '../../lib/liveSpotlight';
+import { applyMonacoLiveSpotlightDecorations } from '../../lib/monacoLiveSpotlight';
 import { buildSideBySideRows, buildUnifiedDiffRows } from '../../lib/unifiedDiff';
 
 interface TerminalGridPaneProps {
@@ -55,6 +59,80 @@ interface CodeLineRowProps {
   isInspected?: boolean;
   xrayHint?: string;
   onClickLine?: () => void;
+  liveChange?: LiveInlineChange;
+  showDeletedGhosts?: boolean;
+  isLiveSpotlightMode?: boolean;
+}
+
+function renderSegmentedLiveLine(
+  line: string,
+  liveChange: LiveInlineChange,
+  showDeletedGhosts: boolean,
+  rawTerminal: boolean
+) {
+  const ghostCol =
+    showDeletedGhosts && liveChange.deletedGhost
+      ? Math.max(0, Math.min(line.length, liveChange.deletedGhost.col - 1))
+      : -1;
+
+  const addedSpans = liveChange.addedRanges
+    .map((r) => ({
+      start: Math.max(0, Math.min(line.length, r.startCol - 1)),
+      end: Math.max(0, Math.min(line.length, r.endCol - 1)),
+    }))
+    .filter((r) => r.end > r.start)
+    .sort((a, b) => a.start - b.start);
+
+  const cuts = new Set<number>([0, line.length]);
+  if (ghostCol >= 0) cuts.add(ghostCol);
+  for (const r of addedSpans) {
+    cuts.add(r.start);
+    cuts.add(r.end);
+  }
+  const sortedCuts = [...cuts].sort((a, b) => a - b);
+
+  const nodes: Array<ReactNode | string> = [];
+  let ghostInserted = false;
+
+  const maybeInsertGhost = (pos: number) => {
+    if (ghostInserted || ghostCol !== pos || !liveChange.deletedGhost) return;
+    ghostInserted = true;
+    nodes.push(
+      <span key={`ghost_${pos}`} className="showcode-inline-deleted-ghost">
+        {liveChange.deletedGhost.text}
+      </span>
+    );
+  };
+
+  for (let i = 0; i < sortedCuts.length - 1; i += 1) {
+    const start = sortedCuts[i]!;
+    const end = sortedCuts[i + 1]!;
+    maybeInsertGhost(start);
+    if (end <= start) continue;
+    const chunk = line.slice(start, end);
+    const isAdded = addedSpans.some((r) => start >= r.start && end <= r.end);
+    const renderedChunk = rawTerminal
+      ? chunk
+      : tokenizeLine(chunk).map((tok, tIdx) => (
+          <span key={`${start}_${tIdx}`} style={{ color: getTokenColor(tok.kind) }}>
+            {tok.text}
+          </span>
+        ));
+
+    if (isAdded) {
+      nodes.push(
+        <span key={`add_${start}`} className="showcode-inline-added">
+          {renderedChunk}
+        </span>
+      );
+    } else {
+      nodes.push(
+        <span key={`norm_${start}`}>{renderedChunk}</span>
+      );
+    }
+  }
+  maybeInsertGhost(line.length);
+  return nodes;
 }
 
 const CodeLineRow = memo(function CodeLineRow({
@@ -72,28 +150,46 @@ const CodeLineRow = memo(function CodeLineRow({
   isInspected = false,
   xrayHint,
   onClickLine,
+  liveChange,
+  showDeletedGhosts = false,
+  isLiveSpotlightMode = false,
 }: CodeLineRowProps) {
+  const hasInlineAdd =
+    liveChange && (liveChange.kind === 'added' || liveChange.addedRanges.length > 0);
+  const hasInlineRemoveOnly =
+    showDeletedGhosts &&
+    liveChange &&
+    Boolean(liveChange.deletedGhost) &&
+    liveChange.addedRanges.length === 0;
+
   const lineClass = isInspected
     ? 'showcode-xray-inspected-line'
-    : isRemoved
+    : isRemoved || hasInlineRemoveOnly
       ? 'showcode-line-removed'
       : isScanLine
         ? 'showcode-read-scan-line'
         : inReadRange
           ? 'showcode-read-range-bg'
-          : isAdded
+          : isAdded || hasInlineAdd
             ? 'showcode-line-added'
-            : '';
+            : isLiveSpotlightMode && isCursorLine
+              ? 'showcode-live-cursor-line'
+              : '';
 
-  const beforeCursor = isCursorLine ? line.slice(0, cursorCol) : line;
-  const afterCursor = isCursorLine ? line.slice(cursorCol) : '';
+  const showAiCaret = !isLiveSpotlightMode && !liveChange && isCursorLine;
+  const beforeCursor = showAiCaret ? line.slice(0, cursorCol) : line;
+  const afterCursor = showAiCaret ? line.slice(cursorCol) : '';
 
   return (
     <div
       data-line-idx={lineNum - 1}
       onClick={onClickLine}
       className={`flex min-h-[1.35em] items-start px-1.5 ${onClickLine ? 'cursor-pointer hover:bg-white/[0.04]' : ''} ${lineClass} ${
-        dimmed ? 'showcode-line-dimmed' : ''
+        dimmed
+          ? isLiveSpotlightMode
+            ? 'showcode-line-spotlight-dimmed'
+            : 'showcode-line-dimmed'
+          : ''
       }`}
     >
       {!rawTerminal && (
@@ -117,7 +213,9 @@ const CodeLineRow = memo(function CodeLineRow({
             : undefined
         }
       >
-        {rawTerminal ? (
+        {liveChange ? (
+          renderSegmentedLiveLine(line, liveChange, showDeletedGhosts, rawTerminal)
+        ) : rawTerminal ? (
           beforeCursor
         ) : (
           tokenizeLine(beforeCursor).map((tok, tIdx) => (
@@ -127,13 +225,13 @@ const CodeLineRow = memo(function CodeLineRow({
           ))
         )}
 
-        {isCursorLine && (
+        {showAiCaret && (
           <span className={scramble ? 'showcode-matrix-head' : 'showcode-ai-caret'}>
             {scramble || '\u200B'}
           </span>
         )}
 
-        {isCursorLine &&
+        {showAiCaret &&
           afterCursor.length > 0 &&
           (rawTerminal
             ? afterCursor
@@ -204,8 +302,12 @@ function TextGridBody({
 }) {
   const settings = useAppStore((s) => s.settings);
   const consumeTabJob = useAppStore((s) => s.consumeTabJob);
+  const clearTabLiveSpotlight = useAppStore((s) => s.clearTabLiveSpotlight);
   const privacy = settings.studio.privacyMasking;
   const focusDimming = settings.studio.focusDimming;
+  const headJob = tab.animationQueue[0] ?? null;
+  const liveSpotlight = !headJob ? tab.liveSpotlight ?? null : null;
+  const [showDeletedGhosts, setShowDeletedGhosts] = useState(false);
 
   const [renderState, setRenderState] = useState<TextRenderState>(() => {
     const initial = normalizeNewlines(maskCodeSecrets(tab.renderedContent, privacy));
@@ -222,8 +324,35 @@ function TextGridBody({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrolledLineRef = useRef<number>(-1);
+  const lastSpotlightScrollTickRef = useRef<number>(-1);
   const runningJobIdRef = useRef<string | null>(null);
-  const headJob = tab.animationQueue[0] ?? null;
+
+  useEffect(() => {
+    if (!liveSpotlight) {
+      setShowDeletedGhosts(false);
+      return;
+    }
+    const hasGhosts =
+      liveSpotlight.deletedLineGhosts.length > 0 ||
+      liveSpotlight.lineChanges.some((c) => Boolean(c.deletedGhost));
+    setShowDeletedGhosts(hasGhosts);
+
+    const ghostTimer = hasGhosts
+      ? setTimeout(() => {
+          setShowDeletedGhosts(false);
+        }, 700)
+      : null;
+    const tick = liveSpotlight.tick;
+    const tabId = tab.id;
+    const idleTimer = setTimeout(() => {
+      clearTabLiveSpotlight(tabId, tick);
+    }, 2000);
+
+    return () => {
+      if (ghostTimer) clearTimeout(ghostTimer);
+      clearTimeout(idleTimer);
+    };
+  }, [tab.id, liveSpotlight?.tick, clearTabLiveSpotlight]);
 
   // Sync settled content when idle or when privacyMasking toggles
   useEffect(() => {
@@ -242,22 +371,32 @@ function TextGridBody({
 
   // Auto-scroll ONLY when the active line number changes (never on every char tick)
   const targetScrollLine =
-    renderState.cursorLine >= 0
-      ? renderState.cursorLine
-      : renderState.readRange
-        ? renderState.readRange.scanLine - 1
-        : -1;
+    liveSpotlight !== null
+      ? liveSpotlight.focusLine - 1
+      : renderState.cursorLine >= 0
+        ? renderState.cursorLine
+        : renderState.readRange
+          ? renderState.readRange.scanLine - 1
+          : -1;
 
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || targetScrollLine < 0) return;
-    if (lastScrolledLineRef.current === targetScrollLine) return;
+    const spotlightTickChanged =
+      liveSpotlight !== null && lastSpotlightScrollTickRef.current !== liveSpotlight.tick;
+    if (!spotlightTickChanged && lastScrolledLineRef.current === targetScrollLine) return;
     lastScrolledLineRef.current = targetScrollLine;
+    if (liveSpotlight !== null) {
+      lastSpotlightScrollTickRef.current = liveSpotlight.tick;
+    }
     const lineEl = el.querySelector<HTMLElement>(
       `[data-line-idx="${targetScrollLine}"]`
     );
-    lineEl?.scrollIntoView({ block: 'nearest' });
-  }, [targetScrollLine]);
+    lineEl?.scrollIntoView({
+      block: spotlightTickChanged ? 'center' : 'nearest',
+      behavior: spotlightTickChanged ? 'smooth' : 'auto',
+    });
+  }, [targetScrollLine, liveSpotlight?.tick]);
 
   // Run head animation job if allowed by concurrency mode
   useEffect(() => {
@@ -579,6 +718,32 @@ function TextGridBody({
             ? renderState.lines
             : renderState.lines.slice(startIdx, endIdx);
         const hiddenBelow = renderState.lines.length - endIdx;
+        const liveChangeMap = new Map<number, LiveInlineChange>();
+        if (liveSpotlight) {
+          for (const c of liveSpotlight.lineChanges) {
+            liveChangeMap.set(c.lineNumber, c);
+          }
+        }
+        const liveDimmingOn =
+          liveSpotlight !== null && (settings.vscodeBridge?.spotlightDimming ?? true);
+        const renderGhostRows = (afterLineNum: number) => {
+          if (!liveSpotlight || !showDeletedGhosts) return null;
+          const ghosts = liveSpotlight.deletedLineGhosts.filter(
+            (g) => g.afterLineNumber === afterLineNum && g.text.trim().length > 0
+          );
+          if (ghosts.length === 0) return null;
+          return ghosts.map((g, gi) => (
+            <div
+              key={`dlg_${afterLineNum}_${gi}`}
+              className="showcode-line-removed showcode-text-removed flex min-h-[1.35em] items-start px-1.5"
+            >
+              {!rawTerminal && (
+                <span className="me-3 w-7 shrink-0 select-none text-right text-[10px]">-</span>
+              )}
+              <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{g.text}</span>
+            </div>
+          ));
+        };
 
         return (
           <>
@@ -590,12 +755,17 @@ function TextGridBody({
                 ··· {startIdx} lines above ···
               </div>
             )}
+            {startIdx === 0 && renderGhostRows(0)}
             {slice.map((line, relIdx) => {
               const absIdx = startIdx + relIdx;
               const lineNum = absIdx + 1;
               const isRemoved = renderState.removedLines.has(absIdx);
               const isAdded = renderState.addedLines.has(absIdx);
-              const isCursorLine = renderState.cursorLine === absIdx;
+              const liveChange = liveChangeMap.get(lineNum);
+              const isCursorLine =
+                liveSpotlight !== null
+                  ? lineNum === liveSpotlight.focusLine
+                  : renderState.cursorLine === absIdx;
               const isScanLine = renderState.readRange?.scanLine === lineNum;
               const inReadRange =
                 renderState.readRange !== null &&
@@ -603,36 +773,51 @@ function TextGridBody({
                 lineNum <= renderState.readRange.end;
 
               const isFocused =
-                isCursorLine ||
-                isAdded ||
-                isRemoved ||
-                isScanLine ||
-                inReadRange ||
-                (renderState.cursorLine >= 0 && Math.abs(absIdx - renderState.cursorLine) <= 2);
+                liveSpotlight !== null
+                  ? lineNum >= liveSpotlight.focusStartLine &&
+                    lineNum <= liveSpotlight.focusEndLine
+                  : isCursorLine ||
+                    isAdded ||
+                    isRemoved ||
+                    isScanLine ||
+                    inReadRange ||
+                    (renderState.cursorLine >= 0 &&
+                      Math.abs(absIdx - renderState.cursorLine) <= 2);
 
               const dimmed =
-                focusDimming &&
-                (renderState.cursorLine >= 0 || renderState.readRange !== null) &&
-                !isFocused;
+                liveSpotlight !== null
+                  ? liveDimmingOn && !isFocused
+                  : focusDimming &&
+                    (renderState.cursorLine >= 0 || renderState.readRange !== null) &&
+                    !isFocused;
 
               return (
-                <CodeLineRow
-                  key={absIdx}
-                  line={line}
-                  lineNum={lineNum}
-                  rawTerminal={rawTerminal}
-                  isRemoved={isRemoved}
-                  isAdded={isAdded}
-                  isCursorLine={isCursorLine}
-                  cursorCol={isCursorLine ? renderState.cursorCol : 0}
-                  scramble={isCursorLine ? renderState.scramble : ''}
-                  isScanLine={isScanLine}
-                  inReadRange={inReadRange}
-                  dimmed={dimmed}
-                  isInspected={inspectedLine === lineNum}
-                  xrayHint={xrayHintsByLine?.[lineNum]}
-                  onClickLine={onInspectLine ? () => onInspectLine(lineNum) : undefined}
-                />
+                <div key={absIdx}>
+                  <CodeLineRow
+                    line={line}
+                    lineNum={lineNum}
+                    rawTerminal={rawTerminal}
+                    isRemoved={isRemoved}
+                    isAdded={isAdded}
+                    isCursorLine={isCursorLine}
+                    cursorCol={
+                      liveSpotlight === null && isCursorLine ? renderState.cursorCol : 0
+                    }
+                    scramble={
+                      liveSpotlight === null && isCursorLine ? renderState.scramble : ''
+                    }
+                    isScanLine={isScanLine}
+                    inReadRange={inReadRange}
+                    dimmed={dimmed}
+                    isInspected={inspectedLine === lineNum}
+                    xrayHint={xrayHintsByLine?.[lineNum]}
+                    onClickLine={onInspectLine ? () => onInspectLine(lineNum) : undefined}
+                    liveChange={liveChange}
+                    showDeletedGhosts={showDeletedGhosts}
+                    isLiveSpotlightMode={liveSpotlight !== null}
+                  />
+                  {renderGhostRows(lineNum)}
+                </div>
               );
             })}
             {hiddenBelow > 0 && (
@@ -669,6 +854,7 @@ function MonacoGridBody({
   const settings = useAppStore((s) => s.settings);
   const xrayEnabled = useAppStore((s) => s.xrayEnabled);
   const consumeTabJob = useAppStore((s) => s.consumeTabJob);
+  const clearTabLiveSpotlight = useAppStore((s) => s.clearTabLiveSpotlight);
   const [editorReady, setEditorReady] = useState(false);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const controllerRef = useRef<MonacoTypingController | null>(null);
@@ -677,6 +863,9 @@ function MonacoGridBody({
     useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const inspectedDecorationsRef =
     useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const liveSpotlightDecorationsRef =
+    useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const lastSpotlightTickRef = useRef<number>(-1);
   const mouseDisposablesRef = useRef<monaco.IDisposable[]>([]);
   const hoverThrottleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onInspectLineRef = useRef(onInspectLine);
@@ -693,6 +882,7 @@ function MonacoGridBody({
     controllerRef.current = ctrl;
     hintsDecorationsRef.current = editor.createDecorationsCollection([]);
     inspectedDecorationsRef.current = editor.createDecorationsCollection([]);
+    liveSpotlightDecorationsRef.current = editor.createDecorationsCollection([]);
 
     for (const d of mouseDisposablesRef.current) d.dispose();
     mouseDisposablesRef.current = [
@@ -733,6 +923,8 @@ function MonacoGridBody({
       mouseDisposablesRef.current = [];
       hintsDecorationsRef.current?.clear();
       inspectedDecorationsRef.current?.clear();
+      liveSpotlightDecorationsRef.current?.clear();
+      lastSpotlightTickRef.current = -1;
       controllerRef.current?.detach();
       controllerRef.current = null;
       const editor = editorRef.current;
@@ -855,6 +1047,59 @@ function MonacoGridBody({
     canAnimate,
     settings.studio.privacyMasking,
     consumeTabJob,
+  ]);
+
+  useEffect(() => {
+    const collection = liveSpotlightDecorationsRef.current;
+    const editor = editorRef.current;
+    const spotlight = tab.liveSpotlight ?? null;
+    if (!editorReady || !editor || !collection || headJob || !spotlight) {
+      collection?.clear();
+      return;
+    }
+
+    const spotlightDimming = settings.vscodeBridge?.spotlightDimming ?? true;
+    const isNewTick = lastSpotlightTickRef.current !== spotlight.tick;
+    lastSpotlightTickRef.current = spotlight.tick;
+
+    const hasGhosts =
+      spotlight.deletedLineGhosts.length > 0 ||
+      spotlight.lineChanges.some((c) => Boolean(c.deletedGhost));
+
+    applyMonacoLiveSpotlightDecorations(editor, collection, spotlight, {
+      spotlightDimming,
+      showDeletedGhosts: hasGhosts,
+      shouldScroll: isNewTick,
+    });
+
+    const ghostTimer = hasGhosts
+      ? setTimeout(() => {
+          applyMonacoLiveSpotlightDecorations(editor, collection, spotlight, {
+            spotlightDimming,
+            showDeletedGhosts: false,
+            shouldScroll: false,
+          });
+        }, 700)
+      : null;
+
+    const tabId = tab.id;
+    const tick = spotlight.tick;
+    const idleTimer = setTimeout(() => {
+      clearTabLiveSpotlight(tabId, tick);
+    }, 2000);
+
+    return () => {
+      if (ghostTimer) clearTimeout(ghostTimer);
+      clearTimeout(idleTimer);
+    };
+  }, [
+    editorReady,
+    tab.id,
+    tab.renderedContent,
+    tab.liveSpotlight?.tick,
+    headJob?.id,
+    settings.vscodeBridge?.spotlightDimming,
+    clearTabLiveSpotlight,
   ]);
 
   return (
@@ -1126,6 +1371,10 @@ export function TerminalGridPane({
   const paneStyle = useAppStore((s) => s.settings.terminalGrid.paneStyle);
   const privacy = useAppStore((s) => s.settings.studio.privacyMasking);
   const closeTab = useAppStore((s) => s.closeTab);
+  const openCodeGuard = useAppStore((s) => s.openCodeGuard);
+  const fileGuardIssues = useAppStore(
+    (s) => s.codeGuardFileIssues[normalizePathForMatch(tab.filePath)]
+  );
   const change = useAppStore((s) => s.fileChanges[tab.filePath]);
   const globalDiffLayout = useAppStore((s) => s.diffLayout);
   const globalDiffScope = useAppStore((s) => s.diffScope);
@@ -1183,6 +1432,30 @@ export function TerminalGridPane({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {fileGuardIssues && fileGuardIssues.length > 0 && (() => {
+            const hasErr = fileGuardIssues.some((i) => i.severity === 'error');
+            return (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openCodeGuard(tab.filePath);
+                }}
+                className="flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[9px] font-bold hover:opacity-90"
+                style={{
+                  backgroundColor: hasErr
+                    ? 'rgba(239, 68, 68, 0.16)'
+                    : 'rgba(245, 158, 11, 0.16)',
+                  color: hasErr ? 'var(--edit-remove)' : '#f59e0b',
+                }}
+                title={`${fileGuardIssues.length} Code Guard`}
+              >
+                <ShieldAlert className="h-2.5 w-2.5" />
+                <span>{fileGuardIssues.length}</span>
+              </button>
+            );
+          })()}
+
           {isBusy && (
             <span
               className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"

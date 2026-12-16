@@ -389,6 +389,8 @@ describe('Phase 11: UX Polish, Adaptive Grid, CLI Auth, Resume Transcript & Turn
       'resume',
       '--json',
       '--skip-git-repo-check',
+      '-c',
+      'approval_policy="never"',
       'thr_123',
       '-',
     ]);

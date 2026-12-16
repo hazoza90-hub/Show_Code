@@ -125,6 +125,34 @@ html[data-hacker='true'] .hacker-border-glow {
   transition: background-color 0.4s ease;
 }
 
+.showcode-inline-added {
+  background-color: rgba(16, 185, 129, 0.28) !important;
+  color: #6ee7b7 !important;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.35);
+}
+
+.showcode-inline-deleted-ghost {
+  background-color: rgba(239, 68, 68, 0.24) !important;
+  color: #fca5a5 !important;
+  text-decoration: line-through;
+  border-radius: 2px;
+  padding: 0 2px;
+  margin: 0 1px;
+  opacity: 0.92;
+}
+
+.showcode-live-cursor-line {
+  background-color: rgba(56, 189, 248, 0.08) !important;
+  border-left: 2px solid var(--accent);
+}
+
+.showcode-line-spotlight-dimmed {
+  opacity: 0.28 !important;
+  filter: blur(0.4px);
+  transition: opacity 0.25s ease, filter 0.25s ease;
+}
+
 .showcode-read-range-bg {
   background-color: rgba(6, 182, 212, 0.08) !important;
 }

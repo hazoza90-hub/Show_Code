@@ -23,6 +23,8 @@ export const IGNORED_DIRS = new Set([
   'target',
   '.idea',
   '.vscode',
+  'AppData',
+  'OneDrive',
 ]);
 
 export const BINARY_EXTS = new Set([
@@ -260,6 +262,59 @@ const EXTERNAL_CACHE_SUBSTRINGS = [
   '/appdata/locallow/',
 ];
 
+export function isUnsafeWorkspaceRoot(folderPath: string | null | undefined): boolean {
+  if (!folderPath || !folderPath.trim()) return true;
+  let resolved: string;
+  try {
+    resolved = resolve(folderPath);
+  } catch {
+    return true;
+  }
+
+  // Reject filesystem roots such as "C:\\" or "/"
+  if (dirname(resolved) === resolved) {
+    return true;
+  }
+
+  const key = normalizePathKey(resolved);
+  const home = homedir();
+  const homeKey = normalizePathKey(home);
+  if (key === homeKey) {
+    return true;
+  }
+
+  const oneDriveKey = normalizePathKey(join(home, 'OneDrive'));
+  if (key === oneDriveKey) {
+    return true;
+  }
+
+  const unsafeRoots = [
+    join(home, 'AppData'),
+    process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'),
+    process.env.APPDATA || join(home, 'AppData', 'Roaming'),
+    join(process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'ShowCode', 'scratch'),
+    join(home, '.showcode', 'scratch'),
+    process.env.SystemRoot || 'C:\\Windows',
+    process.env.ProgramFiles || 'C:\\Program Files',
+    process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+    process.env.ProgramData || 'C:\\ProgramData',
+  ];
+
+  for (const r of unsafeRoots) {
+    if (r && key === normalizePathKey(r)) {
+      return true;
+    }
+  }
+
+  // Reject internal ShowCode scratch folder regardless of drive/location
+  const slashLower = resolved.replace(/\\/g, '/').toLowerCase();
+  if (slashLower.endsWith('/showcode/scratch') || slashLower.endsWith('/.showcode/scratch')) {
+    return true;
+  }
+
+  return false;
+}
+
 export function isExternalDependencyOrCachePath(filePath: string): boolean {
   if (!filePath) return false;
   const norm = filePath.replace(/\\/g, '/').toLowerCase();
@@ -318,6 +373,7 @@ export function scanWorkspaceTree(
   maxDepth = 12,
   maxEntries = 5000
 ): FileTreeNode[] {
+  if (isUnsafeWorkspaceRoot(rootPath)) return [];
   let seen = 0;
 
   const walk = (dirPath: string, depth: number): FileTreeNode[] => {
@@ -339,9 +395,12 @@ export function scanWorkspaceTree(
     for (const entry of entries) {
       if (seen >= maxEntries) break;
       if (entry.isDirectory()) {
+        const lowerName = entry.name.toLowerCase();
         if (
           IGNORED_DIRS.has(entry.name) ||
-          BUILD_ARTIFACT_DIRS.has(entry.name.toLowerCase()) ||
+          lowerName === 'appdata' ||
+          lowerName === 'onedrive' ||
+          BUILD_ARTIFACT_DIRS.has(lowerName) ||
           entry.name.startsWith('.')
         ) {
           continue;
@@ -427,6 +486,7 @@ export class FileSnapshotCache {
   }
 
   seedWorkspace(rootPath: string, maxFiles = 1500): void {
+    if (isUnsafeWorkspaceRoot(rootPath)) return;
     let seeded = 0;
 
     const walk = (dir: string, depth: number): void => {
@@ -442,9 +502,12 @@ export class FileSnapshotCache {
         if (seeded >= maxFiles) break;
         const full = join(dir, entry.name);
         if (entry.isDirectory()) {
+          const lowerName = entry.name.toLowerCase();
           if (
             IGNORED_DIRS.has(entry.name) ||
-            BUILD_ARTIFACT_DIRS.has(entry.name.toLowerCase()) ||
+            lowerName === 'appdata' ||
+            lowerName === 'onedrive' ||
+            BUILD_ARTIFACT_DIRS.has(lowerName) ||
             entry.name.startsWith('.')
           ) {
             continue;

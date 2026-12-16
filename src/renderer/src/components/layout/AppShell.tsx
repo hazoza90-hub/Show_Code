@@ -7,6 +7,7 @@ import {
   PanelLeftOpen,
   PanelRightOpen,
   Radio,
+  ShieldAlert,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
@@ -23,6 +24,7 @@ import { TabBar } from '../editor/TabBar';
 import { CodeViewport } from '../editor/CodeViewport';
 import { TerminalGridView } from '../editor/TerminalGridView';
 import { ProjectGraphView } from '../review/ProjectGraphView';
+import { CodeGuardView } from '../review/CodeGuardView';
 import { SettingsModal } from '../settings/SettingsModal';
 import { AgentLogo, getAgentDisplayName } from '../common/AgentLogo';
 import { maskPath } from '../../lib/privacyMask';
@@ -149,13 +151,25 @@ export function AppShell() {
   const tabs = useAppStore((s) => s.tabs);
   const stats = useAppStore((s) => s.stats);
   const projectGraphOpen = useAppStore((s) => s.projectGraphOpen);
+  const codeGuardOpen = useAppStore((s) => s.codeGuardOpen);
+  const openCodeGuard = useAppStore((s) => s.openCodeGuard);
+  const codeGuardLiveAlert = useAppStore((s) => s.codeGuardLiveAlert);
+  const dismissCodeGuardLiveAlert = useAppStore((s) => s.dismissCodeGuardLiveAlert);
   const explorerCollapsed = useAppStore((s) => s.explorerCollapsed);
   const activityCollapsed = useAppStore((s) => s.activityCollapsed);
   const setExplorerCollapsed = useAppStore((s) => s.setExplorerCollapsed);
   const setActivityCollapsed = useAppStore((s) => s.setActivityCollapsed);
+  const workspacePath = useAppStore((s) => s.workspacePath);
   const projectSwitchNotice = useAppStore((s) => s.projectSwitchNotice);
   const dismissProjectSwitchNotice = useAppStore(
     (s) => s.dismissProjectSwitchNotice
+  );
+  const incomingActivityPrompt = useAppStore((s) => s.incomingActivityPrompt);
+  const dismissIncomingActivityPrompt = useAppStore(
+    (s) => s.dismissIncomingActivityPrompt
+  );
+  const acceptIncomingActivityPrompt = useAppStore(
+    (s) => s.acceptIncomingActivityPrompt
   );
   const externalProjectReads = useAppStore((s) => s.externalProjectReads);
   const dismissExternalProjectRead = useAppStore(
@@ -193,6 +207,14 @@ export function AppShell() {
       // Ignore storage quota errors
     }
   }, [panelSizes]);
+
+  useEffect(() => {
+    if (!codeGuardLiveAlert || codeGuardLiveAlert.isSecurityError) return;
+    const timer = setTimeout(() => {
+      dismissCodeGuardLiveAlert();
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, [codeGuardLiveAlert?.id, dismissCodeGuardLiveAlert]);
 
   const defaultActivitySide: 'left' | 'right' = isRtl ? 'left' : 'right';
   const defaultSidebarSide: 'left' | 'right' = isRtl ? 'right' : 'left';
@@ -267,6 +289,145 @@ export function AppShell() {
       }}
     >
       <TitleBar />
+
+      {codeGuardLiveAlert && (
+        <div
+          className="flex shrink-0 items-center justify-between gap-3 border-b px-3 py-1.5 text-[11px]"
+          style={{
+            backgroundColor: codeGuardLiveAlert.isSecurityError
+              ? 'rgba(239, 68, 68, 0.14)'
+              : 'rgba(245, 158, 11, 0.12)',
+            borderColor: codeGuardLiveAlert.isSecurityError
+              ? 'rgba(239, 68, 68, 0.35)'
+              : 'rgba(245, 158, 11, 0.35)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <ShieldAlert
+              className="h-3.5 w-3.5 shrink-0"
+              style={{
+                color: codeGuardLiveAlert.isSecurityError
+                  ? 'var(--edit-remove)'
+                  : '#f59e0b',
+              }}
+            />
+            <span className="font-bold">
+              {codeGuardLiveAlert.isSecurityError
+                ? t('codeGuardCriticalAlert')
+                : t('codeGuardLiveWarnAlert')}
+            </span>
+            <span dir="ltr" className="truncate font-mono text-[10px]" style={{ color: 'var(--accent)' }}>
+              {maskPath(codeGuardLiveAlert.relativePath, settings.studio.privacyMasking)}:
+              {codeGuardLiveAlert.issue.line}
+            </span>
+            <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
+              {isRtl
+                ? codeGuardLiveAlert.issue.titleAr
+                : codeGuardLiveAlert.issue.titleEn}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const target = codeGuardLiveAlert.filePath;
+                dismissCodeGuardLiveAlert();
+                openCodeGuard(target);
+              }}
+              className="rounded px-2 py-0.5 text-[10px] font-semibold text-white hover:opacity-90"
+              style={{
+                backgroundColor: codeGuardLiveAlert.isSecurityError
+                  ? 'var(--edit-remove)'
+                  : '#f59e0b',
+              }}
+            >
+              {t('codeGuardInspectBtn')}
+            </button>
+            <button
+              type="button"
+              onClick={dismissCodeGuardLiveAlert}
+              className="rounded p-1 opacity-70 hover:opacity-100"
+              aria-label="Dismiss"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {incomingActivityPrompt && (
+        <div
+          className="flex shrink-0 items-center justify-between gap-3 border-b px-3 py-1.5 text-[11px]"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--accent) 12%, var(--bg-surface))',
+            borderColor: 'color-mix(in srgb, var(--accent) 35%, var(--border))',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Radio className="h-3.5 w-3.5 shrink-0 animate-pulse" style={{ color: 'var(--accent)' }} />
+            <AgentLogo
+              agent={incomingActivityPrompt.targetAgent}
+              className="h-3.5 w-3.5 shrink-0"
+            />
+            <span className="font-semibold">
+              {getAgentDisplayName(incomingActivityPrompt.targetAgent)}
+            </span>
+            <span style={{ color: 'var(--text-secondary)' }}>
+              {workspacePath &&
+              incomingActivityPrompt.targetWorkspacePath.toLowerCase() ===
+                workspacePath.toLowerCase()
+                ? t('activityPromptSameProjectAgent')
+                : t('activityPromptTitle')}
+            </span>
+            <span
+              className="truncate rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--accent)',
+              }}
+              title={maskPath(
+                incomingActivityPrompt.targetWorkspacePath,
+                settings.studio.privacyMasking
+              )}
+            >
+              {maskPath(
+                incomingActivityPrompt.targetWorkspaceName,
+                settings.studio.privacyMasking
+              )}
+            </span>
+            {incomingActivityPrompt.summary && (
+              <span
+                className="hidden truncate font-mono text-[10px] sm:inline"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                · {incomingActivityPrompt.summary}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void acceptIncomingActivityPrompt()}
+              className="flex items-center gap-1 rounded px-2.5 py-1 text-[10px] font-semibold text-white transition-opacity hover:opacity-90"
+              style={{ backgroundColor: 'var(--accent)' }}
+            >
+              <span>{t('activityPromptSwitchBtn')}</span>
+              <ArrowUpRight className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={dismissIncomingActivityPrompt}
+              className="rounded p-1 opacity-70 transition-opacity hover:opacity-100"
+              style={{ color: 'var(--text-secondary)' }}
+              aria-label="Dismiss"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       <div
         dir="ltr"
@@ -662,7 +823,9 @@ export function AppShell() {
                 </button>
               </div>
             )}
-            {isTerminalGrid ? (
+            {codeGuardOpen ? (
+              <CodeGuardView />
+            ) : isTerminalGrid ? (
               <TerminalGridView />
             ) : (
               <>

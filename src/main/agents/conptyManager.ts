@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { CliAgentId, CliToolStatus, PtyStartRequest } from '../../shared/types/ipc.ts';
+import { isUnsafeWorkspaceRoot } from './fileSnapshotCache.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -264,6 +265,15 @@ function getBinCacheDir(): string {
   return join(base, 'ShowCode', 'bin');
 }
 
+export function resolveSafeCliScratchDir(): string {
+  const dir =
+    process.platform === 'win32'
+      ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'ShowCode', 'scratch')
+      : join(homedir(), '.showcode', 'scratch');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 export async function ensureConPtyHostBinary(): Promise<string | null> {
   if (process.platform !== 'win32') return null;
   if (!existsSync(CSC_PATH)) return null;
@@ -373,89 +383,138 @@ async function probeCliBinaryHealth(bin: string): Promise<{
   }
 }
 
-export async function checkCliTools(): Promise<CliToolStatus[]> {
-  const home = homedir();
-  const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming');
-  const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+const CLI_TOOLS_CACHE_TTL_MS = 30_000;
+let cachedCliTools: { ts: number; data: CliToolStatus[] } | null = null;
+let inFlightCliToolsPromise: Promise<CliToolStatus[]> | null = null;
 
-  const specs: Array<{
-    id: CliAgentId;
-    command: string;
-    extraCandidates: string[];
-    installCommand: string | null;
-    docsUrl: string;
-  }> = [
-    {
-      id: 'claude',
-      command: 'claude',
-      extraCandidates: [
-        join(home, '.local', 'bin', 'claude.exe'),
-        join(appData, 'npm', 'claude.cmd'),
-      ],
-      installCommand: 'npm install -g @anthropic-ai/claude-code@latest',
-      docsUrl: 'https://docs.anthropic.com/en/docs/claude-code/setup',
-    },
-    {
-      id: 'codex',
-      command: 'codex',
-      extraCandidates: [join(appData, 'npm', 'codex.cmd')],
-      installCommand: 'npm install -g @openai/codex@latest',
-      docsUrl: 'https://github.com/openai/codex',
-    },
-    {
-      id: 'agy',
-      command: 'agy',
-      extraCandidates: [
-        join(localAppData, 'agy', 'bin', 'agy.exe'),
-        join(localAppData, 'agy', 'bin', 'agy.cmd'),
-        join(home, '.local', 'bin', 'agy.exe'),
-        join(home, '.local', 'bin', 'agy.cmd'),
-        join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.exe'),
-        join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.cmd'),
-        join(localAppData, 'Programs', 'antigravity', 'resources', 'bin', 'agy.cmd'),
-        join(home, '.gemini', 'antigravity', 'bin', 'agy.exe'),
-        join(home, '.gemini', 'antigravity', 'bin', 'agy.cmd'),
-        join(appData, 'npm', 'agy.cmd'),
-      ],
-      installCommand:
-        process.platform === 'win32'
-          ? 'irm https://antigravity.google/cli/install.ps1 | iex'
-          : 'curl -fsSL https://antigravity.google/cli/install.sh | sh',
-      docsUrl: 'https://antigravity.google/docs/cli/reference',
-    },
-  ];
+export function invalidateCliToolsCache(): void {
+  cachedCliTools = null;
+}
 
-  const results = await Promise.all(
-    specs.map(async (spec): Promise<CliToolStatus> => {
-      const resolvedPath = await resolveExecutable(spec.command, spec.extraCandidates);
-      if (!resolvedPath) {
+export async function checkCliTools(forceRefresh = false): Promise<CliToolStatus[]> {
+  if (!forceRefresh && cachedCliTools && Date.now() - cachedCliTools.ts < CLI_TOOLS_CACHE_TTL_MS) {
+    return cachedCliTools.data;
+  }
+  if (!forceRefresh && inFlightCliToolsPromise) {
+    return await inFlightCliToolsPromise;
+  }
+
+  const runProbe = async (): Promise<CliToolStatus[]> => {
+    const home = homedir();
+    const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming');
+    const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+
+    const specs: Array<{
+      id: CliAgentId;
+      command: string;
+      extraCandidates: string[];
+      installCommand: string | null;
+      docsUrl: string;
+    }> = [
+      {
+        id: 'claude',
+        command: 'claude',
+        extraCandidates: [
+          join(home, '.local', 'bin', 'claude.exe'),
+          join(appData, 'npm', 'claude.cmd'),
+        ],
+        installCommand: 'npm install -g @anthropic-ai/claude-code@latest',
+        docsUrl: 'https://docs.anthropic.com/en/docs/claude-code/setup',
+      },
+      {
+        id: 'codex',
+        command: 'codex',
+        extraCandidates: [join(appData, 'npm', 'codex.cmd')],
+        installCommand: 'npm install -g @openai/codex@latest',
+        docsUrl: 'https://github.com/openai/codex',
+      },
+      {
+        id: 'agy',
+        command: 'agy',
+        extraCandidates: [
+          join(localAppData, 'agy', 'bin', 'agy.exe'),
+          join(localAppData, 'agy', 'bin', 'agy.cmd'),
+          join(home, '.local', 'bin', 'agy.exe'),
+          join(home, '.local', 'bin', 'agy.cmd'),
+          join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.exe'),
+          join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.cmd'),
+          join(localAppData, 'Programs', 'antigravity', 'resources', 'bin', 'agy.cmd'),
+          join(home, '.gemini', 'antigravity', 'bin', 'agy.exe'),
+          join(home, '.gemini', 'antigravity', 'bin', 'agy.cmd'),
+          join(appData, 'npm', 'agy.cmd'),
+        ],
+        installCommand:
+          process.platform === 'win32'
+            ? 'irm https://antigravity.google/cli/install.ps1 | iex'
+            : 'curl -fsSL https://antigravity.google/cli/install.sh | sh',
+        docsUrl: 'https://antigravity.google/docs/cli/reference',
+      },
+      {
+        id: 'opencode',
+        command: 'opencode',
+        extraCandidates: [
+          join(appData, 'npm', 'opencode.cmd'),
+          join(home, '.opencode', 'bin', 'opencode.exe'),
+          join(home, '.opencode', 'bin', 'opencode.cmd'),
+        ],
+        installCommand: 'npm install -g opencode-ai',
+        docsUrl: 'https://opencode.ai/docs',
+      },
+      {
+        id: 'hermes',
+        command: 'hermes',
+        extraCandidates: [
+          join(localAppData, 'hermes', 'bin', 'hermes.exe'),
+          join(home, '.hermes', 'bin', 'hermes.exe'),
+        ],
+        installCommand:
+          process.platform === 'win32'
+            ? 'irm https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.ps1 | iex'
+            : 'curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash',
+        docsUrl: 'https://github.com/NousResearch/hermes-agent',
+      },
+    ];
+
+    const results = await Promise.all(
+      specs.map(async (spec): Promise<CliToolStatus> => {
+        const resolvedPath = await resolveExecutable(spec.command, spec.extraCandidates);
+        if (!resolvedPath) {
+          return {
+            id: spec.id,
+            command: spec.command,
+            installed: false,
+            resolvedPath: null,
+            installCommand: spec.installCommand,
+            docsUrl: spec.docsUrl,
+            version: null,
+            broken: false,
+            brokenReason: null,
+          };
+        }
+        const health = await probeCliBinaryHealth(resolvedPath);
         return {
           id: spec.id,
           command: spec.command,
-          installed: false,
-          resolvedPath: null,
+          installed: true,
+          resolvedPath,
           installCommand: spec.installCommand,
           docsUrl: spec.docsUrl,
-          version: null,
-          broken: false,
-          brokenReason: null,
+          version: health.version,
+          broken: health.broken,
+          brokenReason: health.brokenReason,
         };
-      }
-      const health = await probeCliBinaryHealth(resolvedPath);
-      return {
-        id: spec.id,
-        command: spec.command,
-        installed: true,
-        resolvedPath,
-        installCommand: spec.installCommand,
-        docsUrl: spec.docsUrl,
-        version: health.version,
-        broken: health.broken,
-        brokenReason: health.brokenReason,
-      };
-    })
-  );
-  return results;
+      })
+    );
+    cachedCliTools = { ts: Date.now(), data: results };
+    return results;
+  };
+
+  inFlightCliToolsPromise = runProbe();
+  try {
+    return await inFlightCliToolsPromise;
+  } finally {
+    inFlightCliToolsPromise = null;
+  }
 }
 
 interface ActivePtySession {
@@ -492,7 +551,10 @@ export class ConPtyManager {
     const token = Symbol(req.sessionId);
     this.activeTokens.set(req.sessionId, token);
 
-    const cwd = req.cwd && existsSync(req.cwd) ? req.cwd : homedir();
+    const cwd =
+      req.cwd && existsSync(req.cwd) && !isUnsafeWorkspaceRoot(req.cwd)
+        ? req.cwd
+        : resolveSafeCliScratchDir();
     const cols = Math.max(20, Math.min(400, req.cols || 80));
     const rows = Math.max(5, Math.min(200, req.rows || 24));
 

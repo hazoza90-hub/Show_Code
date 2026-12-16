@@ -1,8 +1,8 @@
-import { Eye, FileCode2, Network, X } from 'lucide-react';
+import { Eye, FileCode2, Network, ShieldAlert, X } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAppStore } from '../../store/useAppStore';
 import { useTranslation } from '../../i18n/useTranslation';
-import { buildDisambiguatedLabels } from '../../lib/fileLabels';
+import { buildDisambiguatedLabels, normalizePathForMatch } from '../../lib/fileLabels';
 
 export function TabBar() {
   const { t } = useTranslation();
@@ -13,6 +13,9 @@ export function TabBar() {
   const closeTab = useAppStore((s) => s.closeTab);
   const openProjectGraph = useAppStore((s) => s.openProjectGraph);
   const closeProjectGraph = useAppStore((s) => s.closeProjectGraph);
+  const openCodeGuard = useAppStore((s) => s.openCodeGuard);
+  const closeCodeGuard = useAppStore((s) => s.closeCodeGuard);
+  const codeGuardFileIssues = useAppStore((s) => s.codeGuardFileIssues);
 
   if (tabs.length === 0 && !projectGraphOpen) {
     return null;
@@ -44,7 +47,10 @@ export function TabBar() {
                 animate={{ opacity: 1, scale: 1 }}
                 exit={{ opacity: 0, scale: 0.9 }}
                 transition={{ duration: 0.16 }}
-                onClick={() => setActiveTab(tab.id, true)}
+                onClick={() => {
+                  closeCodeGuard();
+                  setActiveTab(tab.id, true);
+                }}
                 className="group flex h-7 shrink-0 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-xs transition-colors"
                 style={{
                   backgroundColor: isActive ? 'var(--bg-editor)' : 'var(--bg-elevated)',
@@ -84,6 +90,33 @@ export function TabBar() {
                     {isEdit ? t('editedTab') : t('readOnlyTab')}
                   </span>
                 )}
+
+                {(() => {
+                  const fileIssues =
+                    codeGuardFileIssues[normalizePathForMatch(tab.filePath)] ?? [];
+                  if (fileIssues.length === 0) return null;
+                  const hasErr = fileIssues.some((i) => i.severity === 'error');
+                  return (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openCodeGuard(tab.filePath);
+                      }}
+                      className="flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[9px] font-bold"
+                      style={{
+                        backgroundColor: hasErr
+                          ? 'rgba(239, 68, 68, 0.16)'
+                          : 'rgba(245, 158, 11, 0.16)',
+                        color: hasErr ? 'var(--edit-remove)' : '#f59e0b',
+                      }}
+                      title={`${fileIssues.length} Code Guard`}
+                    >
+                      <ShieldAlert className="h-2.5 w-2.5" />
+                      <span>{fileIssues.length}</span>
+                    </button>
+                  );
+                })()}
 
                 <button
                   type="button"

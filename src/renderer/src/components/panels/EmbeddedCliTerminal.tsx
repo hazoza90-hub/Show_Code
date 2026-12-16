@@ -75,7 +75,7 @@ export function EmbeddedCliTerminal({
 
     if (initialCommand) {
       term.writeln(`\x1b[36m$ ${initialCommand}\x1b[0m`);
-      term.writeln('\x1b[90mStarting installer... output will stream below.\x1b[0m\r\n');
+      term.writeln('\x1b[90mRunning command... interact or follow output below.\x1b[0m\r\n');
     } else {
       term.writeln('\x1b[90mStarting terminal...\x1b[0m');
     }

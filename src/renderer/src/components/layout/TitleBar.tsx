@@ -17,10 +17,12 @@ import {
   PanelLeft,
   PanelRight,
   Play,
+  Plus,
   Radio,
   RefreshCw,
   ScanSearch,
   Settings,
+  ShieldCheck,
   Square,
   Copy,
   Unlink,
@@ -49,7 +51,12 @@ import {
   groupSessionsByProject,
 } from '../../../../shared/lib/sessionGrouping';
 import { maskPath } from '../../lib/privacyMask';
-import { AgentLogo, getAgentDisplayName } from '../common/AgentLogo';
+import {
+  AgentLogo,
+  CLI_AGENT_ITEMS,
+  cliAgentToLogoKind,
+  getAgentDisplayName,
+} from '../common/AgentLogo';
 
 function formatRelativeTime(timestampMs: number, justNowLabel: string): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
@@ -83,6 +90,11 @@ export function TitleBar() {
   const loadProjectSession = useAppStore((s) => s.loadProjectSession);
   const xrayEnabled = useAppStore((s) => s.xrayEnabled);
   const setXrayEnabled = useAppStore((s) => s.setXrayEnabled);
+  const codeGuardOpen = useAppStore((s) => s.codeGuardOpen);
+  const openCodeGuard = useAppStore((s) => s.openCodeGuard);
+  const closeCodeGuard = useAppStore((s) => s.closeCodeGuard);
+  const codeGuardFileIssues = useAppStore((s) => s.codeGuardFileIssues);
+  const codeGuardReport = useAppStore((s) => s.codeGuardReport);
   const cliChatOpen = useAppStore((s) => s.cliChatOpen);
   const setCliChatOpen = useAppStore((s) => s.setCliChatOpen);
 
@@ -876,6 +888,24 @@ export function TitleBar() {
                     {t('sessionFilterLive')}
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    void window.showcode?.startNewLocalSession(workspacePath);
+                    setSessionMenuOpen(false);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] font-semibold transition-colors hover:opacity-90"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--accent)',
+                  }}
+                  title={t('localSessionsStartNewBtn')}
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>{t('sessionNewBtn')}</span>
+                </button>
               </div>
 
               {/* Session List */}
@@ -1184,13 +1214,7 @@ export function TitleBar() {
               <AgentLogo agent={guiSplitState.window.agentKind} className="h-3.5 w-3.5 shrink-0" />
             ) : activeCliAgent ? (
               <AgentLogo
-                agent={
-                  activeCliAgent === 'claude'
-                    ? 'claude-code'
-                    : activeCliAgent === 'codex'
-                      ? 'codex'
-                      : 'antigravity'
-                }
+                agent={cliAgentToLogoKind(activeCliAgent)}
                 className="h-3.5 w-3.5 shrink-0"
               />
             ) : settings.agentDock.side === 'right' ? (
@@ -1390,13 +1414,7 @@ export function TitleBar() {
                     {t('dockMenuCliSection')}
                   </div>
                   <div className="grid grid-cols-3 gap-1.5">
-                    {(
-                      [
-                        { id: 'claude', label: 'Claude', logo: 'claude-code' },
-                        { id: 'codex', label: 'Codex', logo: 'codex' },
-                        { id: 'agy', label: 'AGY CLI', logo: 'antigravity' },
-                      ] as const
-                    ).map((cli) => {
+                    {CLI_AGENT_ITEMS.map((cli) => {
                       const st = cliTools.find((item) => item.id === cli.id);
                       const isActiveCli = cliDockOpen && activeCliAgent === cli.id;
                       return (
@@ -1415,8 +1433,8 @@ export function TitleBar() {
                             color: 'var(--text-primary)',
                           }}
                         >
-                          <AgentLogo agent={cli.logo} className="h-4 w-4" />
-                          <span>{cli.label}</span>
+                          <AgentLogo agent={cli.logoAgent} className="h-4 w-4" />
+                          <span>{cli.shortLabel}</span>
                           <span
                             className="text-[9px] font-bold"
                             style={{
@@ -1860,6 +1878,72 @@ export function TitleBar() {
           <span className="hidden xl:inline">{t('xrayToggleBtn')}</span>
         </button>
 
+        {/* Code Guard Quality Audit Toggle */}
+        {(() => {
+          const liveFileCount = Object.values(codeGuardFileIssues).reduce(
+            (sum, list) => sum + list.length,
+            0
+          );
+          const totalIssues = codeGuardReport
+            ? codeGuardReport.issues.length
+            : liveFileCount;
+          const hasErrors = codeGuardReport
+            ? codeGuardReport.counts.error > 0
+            : Object.values(codeGuardFileIssues).some((list) =>
+                list.some((i) => i.severity === 'error')
+              );
+          return (
+            <button
+              type="button"
+              onClick={() => (codeGuardOpen ? closeCodeGuard() : openCodeGuard())}
+              className="hidden md:flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 xl:px-2 text-xs font-semibold transition-all"
+              style={{
+                backgroundColor: codeGuardOpen ? 'var(--accent)' : 'var(--bg-elevated)',
+                borderColor: codeGuardOpen
+                  ? 'var(--accent)'
+                  : totalIssues > 0
+                    ? hasErrors
+                      ? 'var(--edit-remove)'
+                      : '#f59e0b'
+                    : 'var(--border)',
+                color: codeGuardOpen ? '#ffffff' : 'var(--text-secondary)',
+                boxShadow: codeGuardOpen ? '0 0 12px var(--accent-glow)' : 'none',
+              }}
+              title={t('codeGuardTooltip')}
+              aria-label={t('codeGuardBtn')}
+            >
+              <ShieldCheck
+                className="h-3.5 w-3.5 shrink-0"
+                style={{
+                  color: codeGuardOpen
+                    ? '#ffffff'
+                    : hasErrors
+                      ? 'var(--edit-remove)'
+                      : totalIssues > 0
+                        ? '#f59e0b'
+                        : 'var(--accent)',
+                }}
+              />
+              <span className="hidden xl:inline">{t('codeGuardBtn')}</span>
+              {totalIssues > 0 && (
+                <span
+                  className="rounded-full px-1.5 py-0 font-mono text-[10px] font-bold"
+                  style={{
+                    backgroundColor: codeGuardOpen
+                      ? 'rgba(255,255,255,0.22)'
+                      : hasErrors
+                        ? 'var(--edit-remove)'
+                        : '#f59e0b',
+                    color: '#ffffff',
+                  }}
+                >
+                  {totalIssues}
+                </span>
+              )}
+            </button>
+          );
+        })()}
+
         {/* Dedicated Hacker Mode Quick Toggle (icon on lg+, full label on xl+, in More menu below lg) */}
         <button
           type="button"
@@ -2039,6 +2123,35 @@ export function TitleBar() {
                   }}
                 >
                   {xrayEnabled ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  if (codeGuardOpen) closeCodeGuard();
+                  else openCodeGuard();
+                }}
+                className="md:hidden flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-90"
+                style={{
+                  backgroundColor: codeGuardOpen ? 'var(--bg-elevated)' : 'var(--bg-app)',
+                  borderColor: codeGuardOpen ? 'var(--accent)' : 'var(--border)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <span className="flex items-center gap-2">
+                  <ShieldCheck className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                  <span>{t('codeGuardBtn')}</span>
+                </span>
+                <span
+                  className="rounded px-1.5 py-0.5 text-[10px] font-bold"
+                  style={{
+                    backgroundColor: codeGuardOpen ? 'var(--accent)' : 'var(--bg-surface)',
+                    color: codeGuardOpen ? '#ffffff' : 'var(--text-muted)',
+                  }}
+                >
+                  {codeGuardReport ? codeGuardReport.issues.length : 'ON'}
                 </span>
               </button>
 

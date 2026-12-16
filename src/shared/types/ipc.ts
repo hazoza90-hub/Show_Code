@@ -1,11 +1,11 @@
-import type { ShowCodeEvent } from './events';
-import type { AppSettings } from './settings';
+import type { AgentKind, SessionAgentKind, ShowCodeEvent } from './events';
+import type { AppSettings, CodeGuardRuleId } from './settings';
 
 export type AdapterState = 'listening' | 'connected' | 'off';
 
 export interface DiscoveredSession {
   id: string;
-  agent: 'antigravity' | 'claude-code' | 'codex';
+  agent: SessionAgentKind;
   sessionFilePath: string;
   workspacePath: string | null;
   workspaceName: string;
@@ -26,7 +26,7 @@ export interface SessionTurnSummary {
 export interface SessionLoadResult {
   ok: boolean;
   sessionId: string;
-  agent?: 'antigravity' | 'claude-code' | 'codex';
+  agent?: SessionAgentKind;
   workspacePath?: string | null;
   mode: SessionLoadMode;
   loadedTurnIndex?: number;
@@ -74,7 +74,7 @@ export interface CliChatTranscriptMessage {
 export interface CliChatSessionTranscript {
   sessionId: string;
   cliResumeId: string | null;
-  agent: CliAgentId;
+  agent: SessionAgentKind | CliAgentId;
   title: string;
   workspacePath: string | null;
   messages: CliChatTranscriptMessage[];
@@ -95,6 +95,8 @@ export interface CliLoginResult {
   loggedIn: boolean;
   message: string;
   authUrl?: string;
+  requiresInteractiveTerminal?: boolean;
+  interactiveCommand?: string;
 }
 
 export interface CliInstallStreamEvent {
@@ -109,9 +111,15 @@ export interface AdapterRuntimeStatus {
   antigravity: AdapterState;
   claudeCode: AdapterState;
   codex: AdapterState;
+  opencode: AdapterState;
+  hermes: AdapterState;
+  zadloop: AdapterState;
+  zcode: AdapterState;
+  vscode: AdapterState;
   universalFs: AdapterState;
   localServerPort: number | null;
   claudeHooksInstalled: boolean;
+  vscodeBridgeInstalled: boolean;
   activeWorkspace: string | null;
   pinnedSessionId: string | null;
 }
@@ -125,6 +133,44 @@ export interface HookActionResult {
 export interface GitFileNumstat {
   added: number;
   removed: number;
+}
+
+export type CodeGuardCategory = 'security' | 'reliability' | 'architecture' | 'hygiene';
+export type CodeGuardSeverity = 'error' | 'warning' | 'info';
+
+export interface CodeGuardIssue {
+  id: string;
+  ruleId: CodeGuardRuleId;
+  category: CodeGuardCategory;
+  severity: CodeGuardSeverity;
+  filePath: string;
+  relativePath: string;
+  line: number;
+  titleEn: string;
+  titleAr: string;
+  detailEn: string;
+  detailAr: string;
+  snippet?: string;
+  metricValue?: number;
+  metricLimit?: number;
+}
+
+export interface CodeGuardReport {
+  workspacePath: string;
+  workspaceName: string;
+  healthScore: number;
+  scannedFiles: number;
+  excludedMetaFiles: number;
+  hasProjectRulesFile: boolean;
+  projectRulesPath: string;
+  counts: {
+    error: number;
+    warning: number;
+    info: number;
+    byCategory: Record<CodeGuardCategory, number>;
+  };
+  issues: CodeGuardIssue[];
+  generatedAt: number;
 }
 
 export interface ProjectFileNode {
@@ -297,7 +343,7 @@ export interface FileReadPayload {
   language: string;
 }
 
-export type CliAgentId = 'claude' | 'codex' | 'agy';
+export type CliAgentId = 'claude' | 'codex' | 'agy' | 'opencode' | 'hermes';
 
 export interface CliToolStatus {
   id: CliAgentId;
@@ -317,7 +363,7 @@ export interface DockableWindowInfo {
   processName: string;
   title: string;
   isAntigravity: boolean;
-  agentKind: 'antigravity' | 'claude-code' | 'codex' | null;
+  agentKind: SessionAgentKind | null;
 }
 
 export interface DockSplitRequest {
@@ -366,6 +412,9 @@ export const IPC_CHANNELS = {
   WORKSPACE_GET_GIT_STATS: 'workspace:getGitStats',
   WORKSPACE_ANALYZE: 'workspace:analyze',
   WORKSPACE_INSPECT_XRAY: 'workspace:inspectXray',
+  CODE_GUARD_AUDIT_WORKSPACE: 'codeGuard:auditWorkspace',
+  CODE_GUARD_AUDIT_FILE: 'codeGuard:auditFile',
+  CODE_GUARD_INIT_PROJECT_RULES: 'codeGuard:initProjectRules',
   FILE_REVEAL: 'file:reveal',
   FILE_READ_FOR_VIEW: 'file:readForView',
   SESSIONS_LIST: 'sessions:list',
@@ -392,6 +441,9 @@ export const IPC_CHANNELS = {
   ADAPTERS_STATUS_CHANGED: 'adapters:statusChanged',
   HOOKS_INSTALL_CLAUDE: 'hooks:installClaude',
   HOOKS_UNINSTALL_CLAUDE: 'hooks:uninstallClaude',
+  VSCODE_BRIDGE_INSTALL: 'vscodeBridge:install',
+  VSCODE_BRIDGE_UNINSTALL: 'vscodeBridge:uninstall',
+  LOCAL_SESSION_START_NEW: 'localSession:startNew',
   DEMO_TRIGGER: 'demo:trigger',
   EVENT_STREAM: 'event:stream',
   AGENT_CLI_CHECK: 'agent:cliCheck',
@@ -420,7 +472,7 @@ export interface ShowCodeAPI {
   getSettings: () => Promise<AppSettings>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
   pickWorkspaceFolder: () => Promise<string | null>;
-  selectWorkspace: (folderPath: string) => Promise<string | null>;
+  selectWorkspace: (folderPath: string, agentHint?: AgentKind) => Promise<string | null>;
   getGitDiffStats: (
     workspacePath: string
   ) => Promise<Record<string, GitFileNumstat> | null>;
@@ -430,6 +482,15 @@ export interface ShowCodeAPI {
     filePath: string,
     content: string
   ) => Promise<FileXrayAnalysis | null>;
+  auditWorkspaceCodeGuard: (workspacePath: string) => Promise<CodeGuardReport | null>;
+  auditFileCodeGuard: (
+    workspacePath: string | null,
+    filePath: string,
+    content: string
+  ) => Promise<CodeGuardIssue[]>;
+  initProjectRulesFile: (
+    workspacePath: string
+  ) => Promise<{ ok: boolean; filePath: string; created: boolean; message: string }>;
   revealInExplorer: (filePath: string) => Promise<void>;
   readFileForView: (filePath: string) => Promise<FileReadPayload | null>;
   listSessions: () => Promise<DiscoveredSession[]>;
@@ -467,9 +528,14 @@ export interface ShowCodeAPI {
   ) => () => void;
   installClaudeHooks: () => Promise<HookActionResult>;
   uninstallClaudeHooks: () => Promise<HookActionResult>;
+  installVscodeBridge: () => Promise<HookActionResult>;
+  uninstallVscodeBridge: () => Promise<HookActionResult>;
+  startNewLocalSession: (
+    workspacePath?: string | null
+  ) => Promise<{ ok: boolean; sessionId: string | null }>;
   triggerDemo: () => Promise<void>;
   onEvent: (callback: (event: ShowCodeEvent) => void) => () => void;
-  checkAgentCliTools: () => Promise<CliToolStatus[]>;
+  checkAgentCliTools: (forceRefresh?: boolean) => Promise<CliToolStatus[]>;
   startAgentPty: (req: PtyStartRequest) => Promise<void>;
   writeAgentPty: (sessionId: string, data: string) => void;
   resizeAgentPty: (sessionId: string, cols: number, rows: number) => void;

@@ -1,4 +1,4 @@
-import { app } from 'electron';
+import electron from 'electron';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -12,7 +12,10 @@ function getClaudeSettingsPath(): string {
 }
 
 function getHookScriptPath(): string {
-  return join(app.getPath('userData'), HOOK_SCRIPT_NAME);
+  const electronMod = electron as unknown as typeof import('electron');
+  const userData =
+    electronMod?.app?.getPath?.('userData') ?? join(homedir(), '.showcode');
+  return join(userData, HOOK_SCRIPT_NAME);
 }
 
 function buildHookScript(port: number): string {

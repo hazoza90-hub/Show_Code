@@ -7,8 +7,10 @@ import {
   type PtyStartRequest,
   type SessionLoadMode,
 } from '../../shared/types/ipc';
+import type { AgentKind } from '../../shared/types/events';
 import type { AppSettings } from '../../shared/types/settings';
 import { installClaudeHooks, uninstallClaudeHooks } from '../agents/claudeHookInstaller';
+import { installVscodeBridge, uninstallVscodeBridge } from '../agents/vscodeBridgeInstaller';
 import { cliChatRunner } from '../agents/cliChatRunner';
 import { cliInstaller } from '../agents/cliInstaller';
 import { checkCliTools, conPtyManager } from '../agents/conptyManager';
@@ -20,18 +22,26 @@ import {
 import { getGitNumstatForWorkspace } from '../agents/gitDiffStats';
 import { orchestrator } from '../agents/orchestrator';
 import { analyzeWorkspaceProject } from '../agents/projectAnalyzer';
+import {
+  auditFileCodeGuard,
+  auditWorkspaceCodeGuard,
+  initProjectRulesFile,
+} from '../agents/codeGuardAnalyzer';
 import { inspectFileXray } from '../agents/codeXrayAnalyzer';
 import { eventBus } from '../bus/eventBus';
 import { settingsStore } from '../store/settingsStore';
 
-function activateWorkspace(folderPath: string): string {
+function activateWorkspace(folderPath: string, agentHint?: AgentKind): string {
   const current = settingsStore.get();
   const deduped = [
     folderPath,
     ...current.recentProjects.filter((p) => p !== folderPath),
   ].slice(0, 8);
   settingsStore.update({ recentProjects: deduped });
-  orchestrator.selectWorkspace(folderPath, undefined, { autoLoadSession: true });
+  orchestrator.selectWorkspace(folderPath, agentHint, {
+    autoLoadSession: !agentHint,
+    clearPin: true,
+  });
   return folderPath;
 }
 
@@ -67,7 +77,10 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
     if (
       patch.connectionMode !== undefined ||
       patch.manualAgent !== undefined ||
-      patch.fsFilterMode !== undefined
+      patch.fsFilterMode !== undefined ||
+      patch.vscodeBridge !== undefined ||
+      patch.localSessions !== undefined ||
+      patch.sessionIsolationMode !== undefined
     ) {
       await orchestrator.applySettings(updated);
     }
@@ -93,10 +106,13 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
     return activateWorkspace(result.filePaths[0]);
   });
 
-  ipcMain.handle(IPC_CHANNELS.WORKSPACE_SELECT, (_event, folderPath: string) => {
-    if (!folderPath) return null;
-    return activateWorkspace(folderPath);
-  });
+  ipcMain.handle(
+    IPC_CHANNELS.WORKSPACE_SELECT,
+    (_event, folderPath: string, agentHint?: AgentKind) => {
+      if (!folderPath) return null;
+      return activateWorkspace(folderPath, agentHint);
+    }
+  );
 
   ipcMain.handle(IPC_CHANNELS.WORKSPACE_GET_GIT_STATS, async (_event, workspacePath: string) => {
     if (!workspacePath) return null;
@@ -113,6 +129,42 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
     (_event, workspacePath: string | null, filePath: string, content: string) => {
       if (!filePath) return null;
       return inspectFileXray(workspacePath, filePath, content ?? '');
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.CODE_GUARD_AUDIT_WORKSPACE,
+    (_event, workspacePath: string) => {
+      if (!workspacePath) return null;
+      return auditWorkspaceCodeGuard(workspacePath, settingsStore.get().codeGuard);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.CODE_GUARD_AUDIT_FILE,
+    (_event, workspacePath: string | null, filePath: string, content: string) => {
+      if (!filePath) return [];
+      return auditFileCodeGuard(
+        workspacePath,
+        filePath,
+        content ?? '',
+        settingsStore.get().codeGuard
+      );
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.CODE_GUARD_INIT_PROJECT_RULES,
+    (_event, workspacePath: string) => {
+      if (!workspacePath) {
+        return {
+          ok: false,
+          filePath: '',
+          created: false,
+          message: 'No project folder selected.',
+        };
+      }
+      return initProjectRulesFile(workspacePath, settingsStore.get().codeGuard);
     }
   );
 
@@ -195,12 +247,33 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
     return res;
   });
 
+  ipcMain.handle(IPC_CHANNELS.VSCODE_BRIDGE_INSTALL, () => {
+    const status = orchestrator.getStatus();
+    const res = installVscodeBridge(
+      status.localServerPort ?? 47821,
+      settingsStore.get().vscodeBridge?.typingMode ?? 'live'
+    );
+    orchestrator.refreshVscodeBridgeStatus();
+    return res;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.VSCODE_BRIDGE_UNINSTALL, () => {
+    const res = uninstallVscodeBridge();
+    orchestrator.refreshVscodeBridgeStatus();
+    return res;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.LOCAL_SESSION_START_NEW, (_event, workspacePath?: string | null) => {
+    const sessionId = orchestrator.startNewLocalSession(workspacePath);
+    return { ok: true, sessionId };
+  });
+
   ipcMain.handle(IPC_CHANNELS.DEMO_TRIGGER, () => {
     eventBus.runDemoSequence();
   });
 
-  ipcMain.handle(IPC_CHANNELS.AGENT_CLI_CHECK, async () => {
-    return await checkCliTools();
+  ipcMain.handle(IPC_CHANNELS.AGENT_CLI_CHECK, async (_event, forceRefresh?: boolean) => {
+    return await checkCliTools(Boolean(forceRefresh));
   });
 
   ipcMain.handle(IPC_CHANNELS.AGENT_PTY_START, async (_event, req: PtyStartRequest) => {

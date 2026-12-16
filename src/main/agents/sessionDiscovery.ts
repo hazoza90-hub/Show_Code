@@ -22,10 +22,27 @@ import {
 } from './fileSnapshotCache.ts';
 import { decodeAgArg } from './parsers/antigravityParser.ts';
 
+import {
+  discoverHermesSessions,
+  resolveHermesDbPaths,
+} from './parsers/hermesParser.ts';
+import {
+  discoverSqliteOpenCodeSessions,
+  resolveOpenCodeDbPaths,
+  resolveZCodeDbPaths,
+} from './parsers/opencodeSqliteParser.ts';
+import { discoverZadLoopSessions } from './parsers/zadloopParser.ts';
+import { discoverLocalRecordedSessions } from './localSessionRecorder.ts';
+
 export interface SessionDiscoveryRoots {
   antigravityRoot?: string;
   claudeRoot?: string;
   codexRoot?: string;
+  opencodeDbPath?: string;
+  zcodeDbPath?: string;
+  hermesDbPath?: string;
+  zadloopRoot?: string;
+  localSessionsRoot?: string;
 }
 
 interface CachedSessionMeta {
@@ -458,6 +475,30 @@ function scanSessionsAcrossAgents(
       });
     }
   }
+
+  // 4. OpenCode (SQLite)
+  const ocDbs = roots?.opencodeDbPath ? [roots.opencodeDbPath] : resolveOpenCodeDbPaths();
+  for (const dbPath of ocDbs) {
+    sessions.push(...discoverSqliteOpenCodeSessions('opencode', dbPath, maxPerAgent, undefined, now));
+  }
+
+  // 5. Hermes Agent (SQLite state.db)
+  const hermesDbs = roots?.hermesDbPath ? [roots.hermesDbPath] : resolveHermesDbPaths();
+  for (const dbPath of hermesDbs) {
+    sessions.push(...discoverHermesSessions(dbPath, maxPerAgent, undefined, now));
+  }
+
+  // 6. ZadLoop (.v4.jsonl.zstd sessions)
+  sessions.push(...discoverZadLoopSessions(roots?.zadloopRoot, undefined, now, maxPerAgent));
+
+  // 7. ZCode (SQLite db.sqlite)
+  const zcodeDbs = roots?.zcodeDbPath ? [roots.zcodeDbPath] : resolveZCodeDbPaths();
+  for (const dbPath of zcodeDbs) {
+    sessions.push(...discoverSqliteOpenCodeSessions('zcode', dbPath, maxPerAgent, undefined, now));
+  }
+
+  // 8. Local Recorded Sessions (VS Code Live Bridge & Universal FS)
+  sessions.push(...discoverLocalRecordedSessions(roots?.localSessionsRoot, undefined, now, maxPerAgent));
 
   return sessions.sort((a, b) => b.lastActiveAt - a.lastActiveAt);
 }

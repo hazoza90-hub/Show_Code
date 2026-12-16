@@ -48,9 +48,9 @@ describe('Phase 8: Agent Dock Defaults, Window Classifier, CLI Discovery & ConPT
 
   it('checks installed CLI tools cleanly without throwing', async () => {
     const tools = await checkCliTools();
-    assert.equal(tools.length, 3);
+    assert.equal(tools.length, 5);
     const ids = tools.map((t) => t.id);
-    assert.deepEqual(ids, ['claude', 'codex', 'agy']);
+    assert.deepEqual(ids, ['claude', 'codex', 'agy', 'opencode', 'hermes']);
     for (const tool of tools) {
       assert.equal(typeof tool.installed, 'boolean');
       assert.ok(tool.docsUrl.startsWith('https://'));

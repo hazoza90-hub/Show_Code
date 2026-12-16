@@ -32,6 +32,7 @@ function getEventIcon(type: ShowCodeEvent['type']) {
   switch (type) {
     case 'file:open':
     case 'file:read':
+    case 'file:cursor':
       return Eye;
     case 'file:edit:start':
     case 'file:edit:apply':
@@ -47,6 +48,7 @@ function getEventIcon(type: ShowCodeEvent['type']) {
       return Search;
     case 'workspace:detected':
     case 'workspace:external-read':
+    case 'workspace:activity-prompt':
       return FolderSearch;
     case 'turn:start':
     default:
@@ -60,12 +62,16 @@ function describeEvent(event: ShowCodeEvent): string {
       return `Workspace: ${event.workspacePath.split(/[/\\]/).pop()}`;
     case 'workspace:external-read':
       return `External Read (${event.externalWorkspaceName}): ${event.filePath.split(/[/\\]/).pop()}`;
+    case 'workspace:activity-prompt':
+      return `Activity (${event.targetWorkspaceName})`;
     case 'agent:status':
       return event.message || event.status;
     case 'file:open':
       return `Open (${event.mode}): ${event.filePath.split(/[/\\]/).pop()}`;
     case 'file:read':
       return `Read L${event.lineStart}-${event.lineEnd}: ${event.filePath.split(/[/\\]/).pop()}`;
+    case 'file:cursor':
+      return `Cursor L${event.line}: ${event.filePath.split(/[/\\]/).pop()}`;
     case 'file:edit:start':
       return `Edit start: ${event.filePath.split(/[/\\]/).pop()}`;
     case 'file:edit:apply':

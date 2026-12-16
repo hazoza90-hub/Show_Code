@@ -33,12 +33,78 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings>): AppSetti
         ...base.agentDock,
         ...(patch.agentDock ?? {}),
       };
-      if ((merged.activeMode as string) === 'antigravity-gui') {
+      if (
+        (merged.activeMode as string) === 'antigravity-gui' ||
+        (merged.activeMode as string) === 'zcode'
+      ) {
         merged.activeMode = 'gui-split';
       }
       if (![30, 35, 40, 50].includes(merged.splitRatio)) {
         merged.splitRatio = 35;
       }
+      return merged;
+    })(),
+    vscodeBridge: (() => {
+      const merged = {
+        ...base.vscodeBridge,
+        ...(patch.vscodeBridge ?? {}),
+      };
+      if (typeof merged.spotlightDimming !== 'boolean') {
+        merged.spotlightDimming = true;
+      }
+      if (merged.spotlightScope !== 'function' && merged.spotlightScope !== 'line') {
+        merged.spotlightScope = 'function';
+      }
+      return merged;
+    })(),
+    localSessions: (() => {
+      const merged = {
+        ...base.localSessions,
+        ...(patch.localSessions ?? {}),
+      };
+      const mins = Number(merged.idleMinutes);
+      merged.idleMinutes = Number.isFinite(mins)
+        ? Math.max(1, Math.min(1440, Math.round(mins)))
+        : 30;
+      return merged;
+    })(),
+    sessionIsolationMode:
+      patch.sessionIsolationMode === 'by-project-and-agent' ||
+      base.sessionIsolationMode === 'by-project-and-agent'
+        ? (patch.sessionIsolationMode ?? base.sessionIsolationMode)
+        : 'by-project',
+    codeGuard: (() => {
+      const merged = {
+        ...base.codeGuard,
+        ...(patch.codeGuard ?? {}),
+      };
+      const clampNum = (v: unknown, def: number, min: number, max: number) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : def;
+      };
+      merged.enabled = Boolean(merged.enabled);
+      merged.liveScanEnabled = Boolean(merged.liveScanEnabled);
+      merged.excludeMetaAndGenerated =
+        typeof merged.excludeMetaAndGenerated === 'boolean'
+          ? merged.excludeMetaAndGenerated
+          : true;
+      merged.liveAlertMode =
+        merged.liveAlertMode === 'toast-all' ? 'toast-all' : 'quiet-security-only';
+      merged.promptLanguage = merged.promptLanguage === 'ar' ? 'ar' : 'en';
+      merged.maxFileLinesWarn = clampNum(merged.maxFileLinesWarn, 400, 100, 5000);
+      merged.maxFileLinesError = clampNum(
+        merged.maxFileLinesError,
+        700,
+        merged.maxFileLinesWarn + 50,
+        10000
+      );
+      merged.maxFunctionLines = clampNum(merged.maxFunctionLines, 70, 15, 500);
+      merged.maxNestingDepth = clampNum(merged.maxNestingDepth, 5, 2, 15);
+      merged.maxParameters = clampNum(merged.maxParameters, 6, 2, 20);
+      merged.maxFanOut = clampNum(merged.maxFanOut, 15, 3, 100);
+      merged.disabledRules = Array.isArray(merged.disabledRules)
+        ? merged.disabledRules
+        : [];
       return merged;
     })(),
   };

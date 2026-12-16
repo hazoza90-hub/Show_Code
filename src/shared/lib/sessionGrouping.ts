@@ -27,7 +27,17 @@ export function filterSessions(
 export function groupSessionsByAgent(
   sessions: DiscoveredSession[]
 ): Array<{ agent: DiscoveredSession['agent']; sessions: DiscoveredSession[] }> {
-  const order: DiscoveredSession['agent'][] = ['antigravity', 'claude-code', 'codex'];
+  const order: DiscoveredSession['agent'][] = [
+    'antigravity',
+    'claude-code',
+    'codex',
+    'opencode',
+    'hermes',
+    'zadloop',
+    'zcode',
+    'vscode',
+    'universal-fs',
+  ];
   return order
     .map((agent) => ({
       agent,

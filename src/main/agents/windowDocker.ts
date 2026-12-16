@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import electron, { type BrowserWindow, type Rectangle } from 'electron';
+import type { SessionAgentKind } from '../../shared/types/events.ts';
 import type {
   DockSplitRequest,
   DockSplitState,
@@ -20,7 +21,7 @@ const EXCLUDED_PROCESSES = new Set([
 export function classifyWindowAgent(
   processName: string,
   title: string
-): 'antigravity' | 'claude-code' | 'codex' | null {
+): SessionAgentKind | null {
   const proc = (processName || '').toLowerCase();
   const ttl = (title || '').toLowerCase();
 
@@ -32,6 +33,26 @@ export function classifyWindowAgent(
   }
   if (proc.includes('codex') || /\bcodex\b/.test(ttl)) {
     return 'codex';
+  }
+  if (proc.includes('opencode') || /\bopencode\b/.test(ttl)) {
+    return 'opencode';
+  }
+  if (proc.includes('hermes') || /\bhermes\b/.test(ttl)) {
+    return 'hermes';
+  }
+  if (proc.includes('zadloop') || /\bzadloop\b/.test(ttl)) {
+    return 'zadloop';
+  }
+  if (proc.includes('zcode') || /\bzcode\b/.test(ttl)) {
+    return 'zcode';
+  }
+  if (
+    proc === 'code' ||
+    proc === 'code - insiders' ||
+    ttl.endsWith('visual studio code') ||
+    ttl.endsWith('visual studio code - insiders')
+  ) {
+    return 'vscode';
   }
   return null;
 }
@@ -92,12 +113,22 @@ public class ShowCodeWinDocker {
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hWnd, out DWMRECT lpRect);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out DWMRECT pvAttribute, int cbAttribute);
 
     private static readonly IntPtr HWND_TOP = IntPtr.Zero;
+    private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOMOVE = 0x0002;
     private const uint SWP_SHOWWINDOW = 0x0040;
     private const uint SWP_NOZORDER = 0x0004;
     private const int SW_MINIMIZE = 6;
@@ -146,7 +177,7 @@ public class ShowCodeWinDocker {
         return IsWindow(new IntPtr(hwndVal));
     }
 
-    public static string PlaceWindow(long hwndVal, int x, int y, int w, int h) {
+    public static string PlaceWindow(long hwndVal, int x, int y, int w, int h, bool bringToFront) {
         var hWnd = new IntPtr(hwndVal);
         if (!IsWindow(hWnd)) return "0";
 
@@ -164,16 +195,41 @@ public class ShowCodeWinDocker {
             padBottom = Math.Max(0, Math.Min(20, wr.Bottom - dwm.Bottom));
         }
 
-        bool moved = SetWindowPos(
-            hWnd,
-            HWND_TOP,
-            x - padLeft,
-            y - padTop,
-            w + padLeft + padRight,
-            h + padTop + padBottom,
-            SWP_SHOWWINDOW | SWP_NOZORDER
-        );
-        if (!moved) return "0";
+        bool moved;
+        if (bringToFront) {
+            moved = SetWindowPos(
+                hWnd,
+                HWND_TOPMOST,
+                x - padLeft,
+                y - padTop,
+                w + padLeft + padRight,
+                h + padTop + padBottom,
+                SWP_SHOWWINDOW
+            );
+            if (!moved) return "0";
+            SetWindowPos(
+                hWnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+            );
+            BringWindowToTop(hWnd);
+            SetForegroundWindow(hWnd);
+        } else {
+            moved = SetWindowPos(
+                hWnd,
+                HWND_TOP,
+                x - padLeft,
+                y - padTop,
+                w + padLeft + padRight,
+                h + padTop + padBottom,
+                SWP_SHOWWINDOW | SWP_NOZORDER
+            );
+            if (!moved) return "0";
+        }
 
         DWMRECT actual;
         if (DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out actual, Marshal.SizeOf(typeof(DWMRECT))) == 0) {
@@ -215,9 +271,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     try {
         if ($cmd -eq "LIST") {
             $out = [ShowCodeWinDocker]::ListTopWindows(${process.pid})
+        } elseif ($cmd.StartsWith("PLACE_TOP ")) {
+            $a = $cmd.Substring(10).Split(" ")
+            $out = [ShowCodeWinDocker]::PlaceWindow([long]$a[0], [int]$a[1], [int]$a[2], [int]$a[3], [int]$a[4], $true)
         } elseif ($cmd.StartsWith("PLACE ")) {
             $a = $cmd.Substring(6).Split(" ")
-            $out = [ShowCodeWinDocker]::PlaceWindow([long]$a[0], [int]$a[1], [int]$a[2], [int]$a[3], [int]$a[4])
+            $out = [ShowCodeWinDocker]::PlaceWindow([long]$a[0], [int]$a[1], [int]$a[2], [int]$a[3], [int]$a[4], $false)
         } elseif ($cmd.StartsWith("MIN ")) {
             $ok = [ShowCodeWinDocker]::MinimizeWin([long]$cmd.Substring(4))
             $out = if ($ok) { "1" } else { "0" }
@@ -246,6 +305,7 @@ export class WindowDocker {
   private side: 'left' | 'right' = 'left';
   private ratioPercent = 35;
   private isVisible = false;
+  private restoreSplitOnUnminimize = false;
   private savedMainBounds: Rectangle | null = null;
   private wasMainMaximized = true;
   private isApplyingBounds = false;
@@ -408,7 +468,10 @@ export class WindowDocker {
     }, 160);
   }
 
-  private async applySideBySideSplit(mainWindow: BrowserWindow | null): Promise<boolean> {
+  private async applySideBySideSplit(
+    mainWindow: BrowserWindow | null,
+    bringToFront = false
+  ): Promise<boolean> {
     if (!this.attachedWindow || !mainWindow || mainWindow.isDestroyed()) return false;
     const screen = (electron as unknown as typeof import('electron')).screen;
     if (!screen) return false;
@@ -442,8 +505,9 @@ export class WindowDocker {
     mainWindow.setBounds(showCodeDip);
 
     const pxRect = screen.dipToScreenRect(mainWindow, agentDip);
+    const cmdPrefix = bringToFront ? 'PLACE_TOP' : 'PLACE';
     const raw = await this.runCmd(
-      `PLACE ${this.attachedWindow.hwnd} ${pxRect.x} ${pxRect.y} ${pxRect.width} ${pxRect.height}`
+      `${cmdPrefix} ${this.attachedWindow.hwnd} ${pxRect.x} ${pxRect.y} ${pxRect.width} ${pxRect.height}`
     );
     const parsed = this.parsePlaceResult(raw);
     if (!parsed.ok) {
@@ -483,6 +547,9 @@ export class WindowDocker {
           this.ratioPercent = Math.round(((wa.x + wa.width - actualLeft) / wa.width) * 100);
         }
       }
+    }
+    if (bringToFront && !mainWindow.isDestroyed()) {
+      mainWindow.moveTop();
     }
     return true;
   }
@@ -751,11 +818,13 @@ export class WindowDocker {
       agentKind: null,
     };
 
+    this.stopAgentBoundsMonitor();
+    this.lastAgentDividerX = null;
     this.attachedWindow = matched;
     this.side = req.side;
     this.ratioPercent = req.ratioPercent;
     this.isVisible = true;
-    const ok = await this.applySideBySideSplit(mainWindow);
+    const ok = await this.applySideBySideSplit(mainWindow, true);
     if (ok) {
       this.startAgentBoundsMonitor(mainWindow);
     }
@@ -778,12 +847,33 @@ export class WindowDocker {
     return this.getState();
   }
 
+  async handleMainWindowMinimized(): Promise<void> {
+    if (!this.attachedWindow || !this.isVisible) {
+      this.restoreSplitOnUnminimize = false;
+      return;
+    }
+    this.restoreSplitOnUnminimize = true;
+    this.stopAgentBoundsMonitor();
+    this.isVisible = false;
+    await this.runCmd(`MIN ${this.attachedWindow.hwnd}`);
+  }
+
+  async handleMainWindowRestored(mainWindow: BrowserWindow | null): Promise<void> {
+    if (!this.restoreSplitOnUnminimize || !this.attachedWindow) {
+      this.restoreSplitOnUnminimize = false;
+      return;
+    }
+    this.restoreSplitOnUnminimize = false;
+    await this.setVisible(true, mainWindow);
+  }
+
   async setVisible(
     visible: boolean,
     mainWindow: BrowserWindow | null
   ): Promise<DockSplitState> {
     if (!this.attachedWindow) {
       this.isVisible = false;
+      this.restoreSplitOnUnminimize = false;
       this.stopAgentBoundsMonitor();
       return this.getState();
     }
@@ -793,6 +883,7 @@ export class WindowDocker {
 
     this.isVisible = visible;
     if (!visible) {
+      this.restoreSplitOnUnminimize = false;
       this.stopAgentBoundsMonitor();
       await this.runCmd(`MIN ${this.attachedWindow.hwnd}`);
       this.restoreMainWindow(mainWindow);
@@ -803,7 +894,7 @@ export class WindowDocker {
           this.savedMainBounds = mainWindow.getBounds();
         }
       }
-      const ok = await this.applySideBySideSplit(mainWindow);
+      const ok = await this.applySideBySideSplit(mainWindow, true);
       if (ok) {
         this.startAgentBoundsMonitor(mainWindow);
       }
@@ -816,6 +907,7 @@ export class WindowDocker {
     this.stopAgentBoundsMonitor();
     this.attachedWindow = null;
     this.isVisible = false;
+    this.restoreSplitOnUnminimize = false;
     if (wasAttachedAndVisible) {
       this.restoreMainWindow(mainWindow);
     }
@@ -835,6 +927,7 @@ export class WindowDocker {
     this.isApplyingBounds = false;
     this.attachedWindow = null;
     this.isVisible = false;
+    this.restoreSplitOnUnminimize = false;
     try {
       this.helper?.stdin.end();
       this.helper?.kill();

@@ -1,10 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { ShowCodeEventInput } from '../../shared/types/events.ts';
+import type { VscodeTypingMode } from '../../shared/types/settings.ts';
 import { parseClaudeHookPayload } from './parsers/claudeCodeParser.ts';
+import { parseVscodeBridgePayload } from './parsers/vscodeBridgeParser.ts';
 import type { ParserHelpers } from './parsers/parserContext.ts';
 
 export interface LocalEventServerOptions {
   getHelpers: () => ParserHelpers;
+  getTypingMode?: () => VscodeTypingMode;
   onEvents: (events: ShowCodeEventInput[]) => void;
   onPortChange?: (port: number | null) => void;
 }
@@ -124,6 +127,15 @@ export class LocalEventServer {
       return;
     }
 
+    if (req.method === 'GET' && url === '/bridge-config') {
+      sendJson(res, 200, {
+        ok: true,
+        port: this.activePort,
+        typingMode: this.options.getTypingMode?.() ?? 'live',
+      });
+      return;
+    }
+
     if (req.method === 'POST' && url === '/event') {
       try {
         const body = await readJsonBody(req);
@@ -155,6 +167,20 @@ export class LocalEventServer {
         sendJson(res, 200, { ok: true, emitted: events.length });
       } catch {
         sendJson(res, 400, { ok: false, error: 'Invalid hook payload' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url === '/hooks/vscode') {
+      try {
+        const body = await readJsonBody(req);
+        const events = parseVscodeBridgePayload(body, this.options.getHelpers());
+        if (events.length > 0) {
+          this.options.onEvents(events);
+        }
+        sendJson(res, 200, { ok: true, emitted: events.length });
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Invalid VS Code payload' });
       }
       return;
     }

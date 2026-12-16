@@ -29,10 +29,62 @@ export type SessionGroupBy = 'by-agent' | 'by-project';
 
 export type AgentDockSide = 'left' | 'right';
 export type AgentSplitRatio = 30 | 35 | 40 | 50;
-export type AgentDockMode = 'gui-split' | 'claude' | 'codex' | 'agy';
+export type AgentDockMode = 'gui-split' | 'claude' | 'codex' | 'agy' | 'opencode' | 'hermes';
 export type TimelineDetailView = 'modal' | 'inline';
 export type FolderOpenSessionBehavior = 'auto-load-latest' | 'manual-pick';
 export type CliChatPosition = 'right' | 'left' | 'bottom';
+export type VscodeTypingMode = 'live' | 'on-pause-or-save';
+export type VscodeSpotlightScope = 'function' | 'line';
+export type LocalSessionSplitMode = 'idle-or-reopen' | 'never';
+export type CodeGuardAlertMode = 'quiet-security-only' | 'toast-all';
+export type CodeGuardPromptLanguage = 'en' | 'ar';
+export type CodeGuardRuleId =
+  | 'hardcoded-secret'
+  | 'env-not-gitignored'
+  | 'hardcoded-machine-path'
+  | 'dangerous-eval-exec'
+  | 'empty-catch'
+  | 'ai-placeholder'
+  | 'type-safety-bypass'
+  | 'debug-leftover'
+  | 'max-file-lines'
+  | 'max-function-lines'
+  | 'max-nesting-depth'
+  | 'max-parameters'
+  | 'circular-dependency'
+  | 'high-fan-out'
+  | 'missing-gitignore'
+  | 'missing-readme'
+  | 'missing-lockfile'
+  | 'missing-tests'
+  | 'orphan-file';
+
+export interface CodeGuardSettings {
+  enabled: boolean;
+  liveScanEnabled: boolean;
+  liveAlertMode: CodeGuardAlertMode;
+  promptLanguage: CodeGuardPromptLanguage;
+  excludeMetaAndGenerated: boolean;
+  maxFileLinesWarn: number;
+  maxFileLinesError: number;
+  maxFunctionLines: number;
+  maxNestingDepth: number;
+  maxParameters: number;
+  maxFanOut: number;
+  disabledRules: CodeGuardRuleId[];
+}
+
+export interface VscodeBridgeSettings {
+  typingMode: VscodeTypingMode;
+  spotlightDimming: boolean;
+  spotlightScope: VscodeSpotlightScope;
+}
+
+export interface LocalSessionRecorderSettings {
+  enabled: boolean;
+  splitMode: LocalSessionSplitMode;
+  idleMinutes: number;
+}
 
 export interface AgentDockSettings {
   openByDefault: boolean;
@@ -92,6 +144,8 @@ export interface AudioSettings {
   volume: number; // 0 to 100
 }
 
+export type SessionIsolationMode = 'by-project' | 'by-project-and-agent';
+
 export interface HackerModeSettings {
   enabled: boolean;
   autoSwitchTheme: boolean;
@@ -134,4 +188,8 @@ export interface AppSettings {
   folderOpenSessionBehavior: FolderOpenSessionBehavior;
   sessionPickerShowTurns: boolean;
   cliChatPosition: CliChatPosition;
+  vscodeBridge: VscodeBridgeSettings;
+  localSessions: LocalSessionRecorderSettings;
+  sessionIsolationMode: SessionIsolationMode;
+  codeGuard: CodeGuardSettings;
 }

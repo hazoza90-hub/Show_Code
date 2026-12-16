@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import type { AgentKind, ShowCodeEvent, ShowCodeEventInput } from '../../shared/types/events.ts';
 import type {
   AdapterRuntimeStatus,
@@ -17,12 +17,17 @@ import {
   detectProjectRoot,
   isExternalDependencyOrCachePath,
   isInternalAgentPath,
+  isUnsafeWorkspaceRoot,
   normalizePathKey,
   safeReadTextFile,
   scanWorkspaceTree,
   shouldAcceptFsEvent,
 } from './fileSnapshotCache.ts';
-import { countLineDiff, createDefaultParserHelpers } from './parsers/parserContext.ts';
+import {
+  countLineDiff,
+  createDefaultParserHelpers,
+  parseSqliteSessionLocator,
+} from './parsers/parserContext.ts';
 import {
   isAntigravityTurnStart,
   parseAntigravityLine,
@@ -36,6 +41,24 @@ import {
   parseCodexJsonlLine,
 } from './parsers/codexParser.ts';
 import {
+  extractOpenCodeChatTranscript,
+  listOpenCodeSessionTurns,
+  loadOpenCodeSessionEvents,
+  resolveOpenCodeDbPaths,
+  resolveZCodeDbPaths,
+} from './parsers/opencodeSqliteParser.ts';
+import {
+  extractHermesChatTranscript,
+  listHermesSessionTurns,
+  loadHermesSessionEvents,
+  resolveHermesDbPaths,
+} from './parsers/hermesParser.ts';
+import {
+  extractZadLoopChatTranscript,
+  listZadLoopSessionTurns,
+  loadZadLoopSessionEvents,
+} from './parsers/zadloopParser.ts';
+import {
   extractRecentTurnsJsonlLines,
   extractSessionChatTranscriptFromFile,
   extractSessionTurnSummaries,
@@ -44,10 +67,22 @@ import {
 import { createAntigravityAdapter } from './adapters/antigravityAdapter.ts';
 import { createClaudeCodeAdapter } from './adapters/claudeCodeAdapter.ts';
 import { createCodexAdapter } from './adapters/codexAdapter.ts';
+import { SqliteSessionAdapter } from './adapters/sqliteSessionAdapter.ts';
+import { ZadLoopAdapter } from './adapters/zadloopAdapter.ts';
 import { UniversalFsAdapter } from './adapters/universalFsAdapter.ts';
 import type { JsonlSessionAdapter } from './adapters/jsonlSessionAdapter.ts';
 import { LocalEventServer } from './localEventServer.ts';
 import { isClaudeHooksInstalled } from './claudeHookInstaller.ts';
+import {
+  isVscodeBridgeInstalled,
+  syncVscodeBridgeExtensionIfInstalled,
+  writeVscodeBridgeConfig,
+} from './vscodeBridgeInstaller.ts';
+import {
+  isLocalRecordedTurnStart,
+  LocalSessionRecorder,
+  parseLocalRecordedLine,
+} from './localSessionRecorder.ts';
 import {
   discoverAllSessions,
   discoverSessionsForWorkspace,
@@ -70,12 +105,20 @@ export class AgentOrchestrator {
   private antigravityAdapter: JsonlSessionAdapter | null = null;
   private claudeCodeAdapter: JsonlSessionAdapter | null = null;
   private codexAdapter: JsonlSessionAdapter | null = null;
+  private opencodeAdapter: SqliteSessionAdapter | null = null;
+  private hermesAdapter: SqliteSessionAdapter | null = null;
+  private zadloopAdapter: ZadLoopAdapter | null = null;
+  private zcodeAdapter: SqliteSessionAdapter | null = null;
   private universalFsAdapter: UniversalFsAdapter | null = null;
   private localServer: LocalEventServer | null = null;
+  private readonly localRecorder: LocalSessionRecorder;
   private discoveryTimer: NodeJS.Timeout | null = null;
 
   private activeWorkspace: string | null = null;
+  private activeAgent: AgentKind | null = null;
   private pinnedSessionId: string | null = null;
+  private readonly lastWorkspaceByAgent = new Map<AgentKind, string>();
+  private readonly lastPromptEmitAt = new Map<string, number>();
   private discoveredSessions: DiscoveredSession[] = [];
   private lastSessionsSignature = '';
   private currentSettings: AppSettings | null = null;
@@ -83,12 +126,49 @@ export class AgentOrchestrator {
     antigravity: 'off',
     claudeCode: 'off',
     codex: 'off',
+    opencode: 'off',
+    hermes: 'off',
+    zadloop: 'off',
+    zcode: 'off',
+    vscode: 'off',
     universalFs: 'off',
     localServerPort: null,
     claudeHooksInstalled: false,
+    vscodeBridgeInstalled: false,
     activeWorkspace: null,
     pinnedSessionId: null,
   };
+
+  constructor(options?: { localSessionsRoot?: string; localCoalesceMs?: number }) {
+    this.localRecorder = new LocalSessionRecorder(
+      options?.localSessionsRoot,
+      options?.localCoalesceMs !== undefined
+        ? { coalesceMs: options.localCoalesceMs }
+        : undefined
+    );
+  }
+
+  configureSettingsForTest(settings: AppSettings): void {
+    this.currentSettings = settings;
+    if (settings.localSessions) {
+      this.localRecorder.configure(settings.localSessions);
+    }
+  }
+
+  ingestEvents(
+    events: ShowCodeEventInput[],
+    source: string,
+    options?: { skipReconcile?: boolean }
+  ): void {
+    this.handleIncomingEvents(events, source, options);
+  }
+
+  getActiveWorkspaceState(): { activeWorkspace: string | null; activeAgent: AgentKind | null } {
+    return {
+      activeWorkspace: this.activeWorkspace,
+      activeAgent: this.activeAgent,
+    };
+  }
 
   onStatusChange(listener: (status: AdapterRuntimeStatus) => void): () => void {
     this.statusListeners.add(listener);
@@ -121,6 +201,7 @@ export class AgentOrchestrator {
     return {
       ...this.status,
       claudeHooksInstalled: isClaudeHooksInstalled(),
+      vscodeBridgeInstalled: isVscodeBridgeInstalled(),
       pinnedSessionId: this.pinnedSessionId,
     };
   }
@@ -153,12 +234,18 @@ export class AgentOrchestrator {
   }
 
   async start(settings: AppSettings): Promise<void> {
+    this.currentSettings = settings;
     if (!this.localServer) {
       this.localServer = new LocalEventServer({
         getHelpers: () => createDefaultParserHelpers(this.cache, this.activeWorkspace),
+        getTypingMode: () => this.currentSettings?.vscodeBridge?.typingMode ?? 'live',
         onEvents: (events) => this.handleIncomingEvents(events, 'local-api'),
         onPortChange: (port) => {
           this.status.localServerPort = port;
+          writeVscodeBridgeConfig(
+            port,
+            this.currentSettings?.vscodeBridge?.typingMode ?? 'live'
+          );
           this.emitStatus();
         },
       });
@@ -177,6 +264,15 @@ export class AgentOrchestrator {
 
   async applySettings(settings: AppSettings): Promise<void> {
     this.currentSettings = settings;
+    if (settings.localSessions) {
+      this.localRecorder.configure(settings.localSessions);
+    }
+    if (settings.vscodeBridge) {
+      writeVscodeBridgeConfig(this.status.localServerPort, settings.vscodeBridge.typingMode);
+      if (isVscodeBridgeInstalled()) {
+        syncVscodeBridgeExtensionIfInstalled(this.status.localServerPort ?? 47821);
+      }
+    }
     const mode = settings.connectionMode;
     const manualAgent = settings.manualAgent;
 
@@ -192,6 +288,26 @@ export class AgentOrchestrator {
       mode === 'auto' ||
       mode === 'picker-auto' ||
       (mode === 'manual' && manualAgent === 'codex');
+    const wantOpenCode =
+      mode === 'auto' ||
+      mode === 'picker-auto' ||
+      (mode === 'manual' && manualAgent === 'opencode');
+    const wantHermes =
+      mode === 'auto' ||
+      mode === 'picker-auto' ||
+      (mode === 'manual' && manualAgent === 'hermes');
+    const wantZadLoop =
+      mode === 'auto' ||
+      mode === 'picker-auto' ||
+      (mode === 'manual' && manualAgent === 'zadloop');
+    const wantZCode =
+      mode === 'auto' ||
+      mode === 'picker-auto' ||
+      (mode === 'manual' && manualAgent === 'zcode');
+    const wantVscode =
+      mode === 'auto' ||
+      mode === 'picker-auto' ||
+      (mode === 'manual' && manualAgent === 'vscode');
     const wantFs =
       mode === 'auto' ||
       mode === 'picker-auto' ||
@@ -230,6 +346,51 @@ export class AgentOrchestrator {
         )
     );
 
+    this.toggleSqliteAdapter('opencode', wantOpenCode, () =>
+      new SqliteSessionAdapter({
+        agent: 'opencode',
+        resolveDbPaths: resolveOpenCodeDbPaths,
+        getHelpers: () => createDefaultParserHelpers(this.cache, this.activeWorkspace),
+        onEvents: (events) => this.handleIncomingEvents(events, 'opencode'),
+        onStatusChange: (s) => this.updateAdapterState('opencode', s),
+      })
+    );
+
+    this.toggleSqliteAdapter('hermes', wantHermes, () =>
+      new SqliteSessionAdapter({
+        agent: 'hermes',
+        resolveDbPaths: resolveHermesDbPaths,
+        getHelpers: () => createDefaultParserHelpers(this.cache, this.activeWorkspace),
+        onEvents: (events) => this.handleIncomingEvents(events, 'hermes'),
+        onStatusChange: (s) => this.updateAdapterState('hermes', s),
+      })
+    );
+
+    this.toggleSqliteAdapter('zcode', wantZCode, () =>
+      new SqliteSessionAdapter({
+        agent: 'zcode',
+        resolveDbPaths: resolveZCodeDbPaths,
+        getHelpers: () => createDefaultParserHelpers(this.cache, this.activeWorkspace),
+        onEvents: (events) => this.handleIncomingEvents(events, 'zcode'),
+        onStatusChange: (s) => this.updateAdapterState('zcode', s),
+      })
+    );
+
+    if (wantZadLoop) {
+      if (!this.zadloopAdapter) {
+        this.zadloopAdapter = new ZadLoopAdapter({
+          getHelpers: () => createDefaultParserHelpers(this.cache, this.activeWorkspace),
+          onEvents: (events) => this.handleIncomingEvents(events, 'zadloop'),
+          onStatusChange: (s) => this.updateAdapterState('zadloop', s),
+        });
+        this.zadloopAdapter.start();
+      }
+    } else if (this.zadloopAdapter) {
+      this.zadloopAdapter.stop();
+      this.zadloopAdapter = null;
+      this.updateAdapterState('zadloop', 'off');
+    }
+
     if (wantFs) {
       if (!this.universalFsAdapter) {
         this.universalFsAdapter = new UniversalFsAdapter({
@@ -262,6 +423,14 @@ export class AgentOrchestrator {
       this.updateAdapterState('universalFs', 'off');
     }
 
+    if (wantVscode) {
+      if (this.status.vscode === 'off') {
+        this.updateAdapterState('vscode', 'listening');
+      }
+    } else {
+      this.updateAdapterState('vscode', 'off');
+    }
+
     this.emitStatus();
   }
 
@@ -284,16 +453,33 @@ export class AgentOrchestrator {
     }
     if (!session) return [];
 
+    if (session.agent === 'opencode' || session.agent === 'zcode') {
+      const loc = parseSqliteSessionLocator(session.sessionFilePath);
+      return loc ? listOpenCodeSessionTurns(loc.dbPath, loc.sessionId) : [];
+    }
+    if (session.agent === 'hermes') {
+      const loc = parseSqliteSessionLocator(session.sessionFilePath);
+      return loc ? listHermesSessionTurns(loc.dbPath, loc.sessionId) : [];
+    }
+    if (session.agent === 'zadloop') {
+      return listZadLoopSessionTurns(session.sessionFilePath);
+    }
+
     const isTurnStart =
       session.agent === 'antigravity'
         ? isAntigravityTurnStart
         : session.agent === 'claude-code'
           ? isClaudeTurnStart
-          : isCodexTurnStart;
+          : session.agent === 'vscode' || session.agent === 'universal-fs'
+            ? isLocalRecordedTurnStart
+            : isCodexTurnStart;
 
     const extractPrompt = (entry: unknown): string => {
       if (!entry || typeof entry !== 'object') return '';
       const rec = entry as Record<string, unknown>;
+      if (session!.agent === 'vscode' || session!.agent === 'universal-fs') {
+        return typeof rec.promptSummary === 'string' ? rec.promptSummary : '';
+      }
       if (session!.agent === 'antigravity') {
         const raw = typeof rec.content === 'string' ? rec.content : '';
         return raw
@@ -345,22 +531,74 @@ export class AgentOrchestrator {
     }
     if (!session || turnIndex < 1) return [];
 
+    const helpers = createDefaultParserHelpers(
+      this.cache,
+      session.workspacePath ?? this.activeWorkspace
+    );
+
+    if (
+      session.agent === 'opencode' ||
+      session.agent === 'zcode' ||
+      session.agent === 'hermes' ||
+      session.agent === 'zadloop'
+    ) {
+      let evts: ShowCodeEventInput[] = [];
+      if (session.agent === 'opencode' || session.agent === 'zcode') {
+        const loc = parseSqliteSessionLocator(session.sessionFilePath);
+        if (loc) {
+          evts = loadOpenCodeSessionEvents(
+            session.agent,
+            loc.dbPath,
+            loc.sessionId,
+            'single-turn',
+            helpers,
+            turnIndex
+          ).events;
+        }
+      } else if (session.agent === 'hermes') {
+        const loc = parseSqliteSessionLocator(session.sessionFilePath);
+        if (loc) {
+          evts = loadHermesSessionEvents(
+            loc.dbPath,
+            loc.sessionId,
+            'single-turn',
+            helpers,
+            turnIndex
+          ).events;
+        }
+      } else {
+        evts = loadZadLoopSessionEvents(
+          session.sessionFilePath,
+          'single-turn',
+          helpers,
+          turnIndex
+        ).events;
+      }
+
+      const baseTs = Date.now();
+      return evts.map((evt, idx) => ({
+        ...evt,
+        id: `turn_${turnIndex}_${idx + 1}`,
+        timestamp: evt.timestamp ?? baseTs + idx + 1,
+      })) as ShowCodeEvent[];
+    }
+
     const isTurnStart =
       session.agent === 'antigravity'
         ? isAntigravityTurnStart
         : session.agent === 'claude-code'
           ? isClaudeTurnStart
-          : isCodexTurnStart;
-    const helpers = createDefaultParserHelpers(
-      this.cache,
-      session.workspacePath ?? this.activeWorkspace
-    );
+          : session.agent === 'vscode' || session.agent === 'universal-fs'
+            ? isLocalRecordedTurnStart
+            : isCodexTurnStart;
     const parseEntry =
       session.agent === 'antigravity'
         ? (entry: unknown) => parseAntigravityLine(entry, helpers)
         : session.agent === 'claude-code'
           ? (entry: unknown) => parseClaudeJsonlLine(entry, helpers)
-          : (entry: unknown) => parseCodexJsonlLine(entry, helpers);
+          : session.agent === 'vscode' || session.agent === 'universal-fs'
+            ? (entry: unknown) => parseLocalRecordedLine(entry)
+            : (entry: unknown) => parseCodexJsonlLine(entry, helpers);
 
     const single = extractSingleTurnJsonlLines(
       session.sessionFilePath,
@@ -395,6 +633,21 @@ export class AgentOrchestrator {
         this.discoveredSessions.find((s) => s.id === sessionId);
     }
     if (!session) return null;
+
+    if (session.agent === 'opencode' || session.agent === 'zcode') {
+      const loc = parseSqliteSessionLocator(session.sessionFilePath);
+      return loc ? extractOpenCodeChatTranscript(session.agent, loc.dbPath, loc.sessionId) : null;
+    }
+    if (session.agent === 'hermes') {
+      const loc = parseSqliteSessionLocator(session.sessionFilePath);
+      return loc ? extractHermesChatTranscript(loc.dbPath, loc.sessionId) : null;
+    }
+    if (session.agent === 'zadloop') {
+      return extractZadLoopChatTranscript(session.sessionFilePath);
+    }
+    if (session.agent === 'vscode' || session.agent === 'universal-fs') {
+      return null;
+    }
 
     return extractSessionChatTranscriptFromFile(
       session.sessionFilePath,
@@ -434,9 +687,13 @@ export class AgentOrchestrator {
     }
 
     this.pinnedSessionId = sessionId;
+    this.activeAgent = session.agent;
 
-    if (session.workspacePath && existsSync(session.workspacePath)) {
+    if (session.workspacePath && existsSync(session.workspacePath) && !isUnsafeWorkspaceRoot(session.workspacePath)) {
       const targetResolved = resolve(session.workspacePath);
+      if (session.agent !== 'universal-fs') {
+        this.lastWorkspaceByAgent.set(session.agent, targetResolved);
+      }
       if (
         !this.activeWorkspace ||
         normalizePathKey(this.activeWorkspace) !== normalizePathKey(targetResolved)
@@ -449,68 +706,93 @@ export class AgentOrchestrator {
     }
 
     // Pin the matching adapter to continue tailing live from the end without double-hydrating
-    if (session.agent === 'antigravity') {
-      this.antigravityAdapter?.pinFile(session.sessionFilePath, false);
-      this.claudeCodeAdapter?.pinFile(null);
-      this.codexAdapter?.pinFile(null);
-    } else if (session.agent === 'claude-code') {
-      this.claudeCodeAdapter?.pinFile(session.sessionFilePath, false);
-      this.antigravityAdapter?.pinFile(null);
-      this.codexAdapter?.pinFile(null);
-    } else if (session.agent === 'codex') {
-      this.codexAdapter?.pinFile(session.sessionFilePath, false);
-      this.antigravityAdapter?.pinFile(null);
-      this.claudeCodeAdapter?.pinFile(null);
-    }
+    this.pinMatchingAdapter(session, false);
 
-    const isTurnStart =
-      session.agent === 'antigravity'
-        ? isAntigravityTurnStart
-        : session.agent === 'claude-code'
-          ? isClaudeTurnStart
-          : isCodexTurnStart;
     const helpers = createDefaultParserHelpers(this.cache, this.activeWorkspace);
-    const parseEntry =
-      session.agent === 'antigravity'
-        ? (entry: unknown) => parseAntigravityLine(entry, helpers)
-        : session.agent === 'claude-code'
-          ? (entry: unknown) => parseClaudeJsonlLine(entry, helpers)
-          : (entry: unknown) => parseCodexJsonlLine(entry, helpers);
+    let parsedEvents: ShowCodeEventInput[] = [];
+    let totalTurns = 0;
+    let loadedTurns = 0;
+    let hasMoreTurns = false;
+    let loadedTurnIndex: number | undefined = mode === 'single-turn' ? turnIndex : undefined;
 
-    let extractedEntries: unknown[];
-    let totalTurns: number;
-    let loadedTurns: number;
-    let hasMoreTurns: boolean;
-    let loadedTurnIndex: number | undefined;
-
-    if (mode === 'single-turn' && typeof turnIndex === 'number' && turnIndex >= 1) {
-      const single = extractSingleTurnJsonlLines(
-        session.sessionFilePath,
-        isTurnStart,
-        turnIndex
-      );
-      extractedEntries = single.entries;
-      totalTurns = single.totalTurns;
-      loadedTurns = single.entries.length > 0 ? 1 : 0;
-      hasMoreTurns = single.totalTurns > 1;
-      loadedTurnIndex = turnIndex;
+    if (session.agent === 'opencode' || session.agent === 'zcode') {
+      const loc = parseSqliteSessionLocator(session.sessionFilePath);
+      if (loc) {
+        const res = loadOpenCodeSessionEvents(
+          session.agent,
+          loc.dbPath,
+          loc.sessionId,
+          mode,
+          helpers,
+          turnIndex
+        );
+        parsedEvents = res.events;
+        totalTurns = res.totalTurns;
+        loadedTurns = res.loadedTurns;
+        hasMoreTurns = totalTurns > loadedTurns;
+      }
+    } else if (session.agent === 'hermes') {
+      const loc = parseSqliteSessionLocator(session.sessionFilePath);
+      if (loc) {
+        const res = loadHermesSessionEvents(loc.dbPath, loc.sessionId, mode, helpers, turnIndex);
+        parsedEvents = res.events;
+        totalTurns = res.totalTurns;
+        loadedTurns = res.loadedTurns;
+        hasMoreTurns = totalTurns > loadedTurns;
+      }
+    } else if (session.agent === 'zadloop') {
+      const res = loadZadLoopSessionEvents(session.sessionFilePath, mode, helpers, turnIndex);
+      parsedEvents = res.events;
+      totalTurns = res.totalTurns;
+      loadedTurns = res.loadedTurns;
+      hasMoreTurns = totalTurns > loadedTurns;
     } else {
-      const extracted = extractRecentTurnsJsonlLines(
-        session.sessionFilePath,
-        isTurnStart,
-        mode === 'full' ? 'all' : 3
-      );
-      extractedEntries = extracted.entries;
-      totalTurns = extracted.totalTurns;
-      loadedTurns = extracted.loadedTurns;
-      hasMoreTurns = extracted.hasMoreTurns;
-    }
+      const isTurnStart =
+        session.agent === 'antigravity'
+          ? isAntigravityTurnStart
+          : session.agent === 'claude-code'
+            ? isClaudeTurnStart
+            : session.agent === 'vscode' || session.agent === 'universal-fs'
+              ? isLocalRecordedTurnStart
+              : isCodexTurnStart;
+      const parseEntry =
+        session.agent === 'antigravity'
+          ? (entry: unknown) => parseAntigravityLine(entry, helpers)
+          : session.agent === 'claude-code'
+            ? (entry: unknown) => parseClaudeJsonlLine(entry, helpers)
+            : session.agent === 'vscode' || session.agent === 'universal-fs'
+              ? (entry: unknown) => parseLocalRecordedLine(entry)
+              : (entry: unknown) => parseCodexJsonlLine(entry, helpers);
 
-    const parsedEvents: ShowCodeEventInput[] = [];
-    for (const entry of extractedEntries) {
-      const evts = parseEntry(entry);
-      for (const evt of evts) {
-        parsedEvents.push(evt);
+      let extractedEntries: unknown[];
+      if (mode === 'single-turn' && typeof turnIndex === 'number' && turnIndex >= 1) {
+        const single = extractSingleTurnJsonlLines(
+          session.sessionFilePath,
+          isTurnStart,
+          turnIndex
+        );
+        extractedEntries = single.entries;
+        totalTurns = single.totalTurns;
+        loadedTurns = single.entries.length > 0 ? 1 : 0;
+        hasMoreTurns = single.totalTurns > 1;
+        loadedTurnIndex = turnIndex;
+      } else {
+        const extracted = extractRecentTurnsJsonlLines(
+          session.sessionFilePath,
+          isTurnStart,
+          mode === 'full' ? 'all' : 3
+        );
+        extractedEntries = extracted.entries;
+        totalTurns = extracted.totalTurns;
+        loadedTurns = extracted.loadedTurns;
+        hasMoreTurns = extracted.hasMoreTurns;
+      }
+
+      for (const entry of extractedEntries) {
+        const evts = parseEntry(entry);
+        for (const evt of evts) {
+          parsedEvents.push(evt);
+        }
       }
     }
 
@@ -526,7 +808,7 @@ export class AgentOrchestrator {
       this.handleIncomingEvents(emitBatch, session.agent, { skipReconcile: true });
     }
 
-    if (session.workspacePath && existsSync(session.workspacePath)) {
+    if (session.workspacePath && existsSync(session.workspacePath) && !isUnsafeWorkspaceRoot(session.workspacePath)) {
       this.cache.seedWorkspace(resolve(session.workspacePath), 1500);
     }
     this.emitStatus();
@@ -554,9 +836,7 @@ export class AgentOrchestrator {
     this.pinnedSessionId = sessionId;
 
     if (!sessionId) {
-      this.antigravityAdapter?.pinFile(null);
-      this.claudeCodeAdapter?.pinFile(null);
-      this.codexAdapter?.pinFile(null);
+      this.pinMatchingAdapter(null, false);
       this.emitStatus();
       return;
     }
@@ -570,28 +850,17 @@ export class AgentOrchestrator {
       return;
     }
 
-    if (session.workspacePath && existsSync(session.workspacePath)) {
+    if (session.workspacePath && existsSync(session.workspacePath) && !isUnsafeWorkspaceRoot(session.workspacePath)) {
       this.selectWorkspace(session.workspacePath, session.agent, {
         skipSeed: true,
         autoLoadSession: false,
       });
     }
+    this.activeAgent = session.agent;
 
-    if (session.agent === 'antigravity') {
-      this.antigravityAdapter?.pinFile(session.sessionFilePath, true);
-      this.claudeCodeAdapter?.pinFile(null);
-      this.codexAdapter?.pinFile(null);
-    } else if (session.agent === 'claude-code') {
-      this.claudeCodeAdapter?.pinFile(session.sessionFilePath, true);
-      this.antigravityAdapter?.pinFile(null);
-      this.codexAdapter?.pinFile(null);
-    } else if (session.agent === 'codex') {
-      this.codexAdapter?.pinFile(session.sessionFilePath, true);
-      this.antigravityAdapter?.pinFile(null);
-      this.claudeCodeAdapter?.pinFile(null);
-    }
+    this.pinMatchingAdapter(session, true);
 
-    if (session.workspacePath && existsSync(session.workspacePath)) {
+    if (session.workspacePath && existsSync(session.workspacePath) && !isUnsafeWorkspaceRoot(session.workspacePath)) {
       this.cache.seedWorkspace(resolve(session.workspacePath), 1500);
     }
     this.emitStatus();
@@ -600,12 +869,27 @@ export class AgentOrchestrator {
   selectWorkspace(
     folderPath: string,
     agentHint?: AgentKind,
-    options?: { skipSeed?: boolean; preserveCache?: boolean; autoLoadSession?: boolean }
+    options?: {
+      skipSeed?: boolean;
+      preserveCache?: boolean;
+      autoLoadSession?: boolean;
+      clearPin?: boolean;
+    }
   ): void {
-    if (!folderPath || !existsSync(folderPath)) return;
+    if (!folderPath || !existsSync(folderPath) || isUnsafeWorkspaceRoot(folderPath)) return;
+    if (options?.clearPin) {
+      this.pinnedSessionId = null;
+      this.pinMatchingAdapter(null, false);
+    }
     const normalized = resolve(folderPath);
     this.activeWorkspace = normalized;
     this.status.activeWorkspace = normalized;
+    if (agentHint && agentHint !== 'universal-fs') {
+      this.activeAgent = agentHint;
+      this.lastWorkspaceByAgent.set(agentHint, normalized);
+    } else if (!options?.skipSeed) {
+      this.activeAgent = null;
+    }
 
     if (!options?.preserveCache) {
       this.cache.clear();
@@ -646,7 +930,19 @@ export class AgentOrchestrator {
     this.emitStatus();
   }
 
+  refreshVscodeBridgeStatus(): void {
+    this.emitStatus();
+  }
+
+  startNewLocalSession(workspacePath?: string | null): string | null {
+    const targetWs = workspacePath ?? this.activeWorkspace;
+    const id = this.localRecorder.startNewSession(targetWs);
+    this.refreshDiscoveredSessions(true);
+    return id;
+  }
+
   stopAll(): void {
+    this.localRecorder.flushAll();
     if (this.discoveryTimer) {
       clearInterval(this.discoveryTimer);
       this.discoveryTimer = null;
@@ -662,6 +958,14 @@ export class AgentOrchestrator {
     this.claudeCodeAdapter = null;
     this.codexAdapter?.stop();
     this.codexAdapter = null;
+    this.opencodeAdapter?.stop();
+    this.opencodeAdapter = null;
+    this.hermesAdapter?.stop();
+    this.hermesAdapter = null;
+    this.zadloopAdapter?.stop();
+    this.zadloopAdapter = null;
+    this.zcodeAdapter?.stop();
+    this.zcodeAdapter = null;
     this.universalFsAdapter?.stop();
     this.universalFsAdapter = null;
     this.localServer?.stop();
@@ -670,13 +974,80 @@ export class AgentOrchestrator {
       antigravity: 'off',
       claudeCode: 'off',
       codex: 'off',
+      opencode: 'off',
+      hermes: 'off',
+      zadloop: 'off',
+      zcode: 'off',
+      vscode: 'off',
       universalFs: 'off',
       localServerPort: null,
       claudeHooksInstalled: isClaudeHooksInstalled(),
+      vscodeBridgeInstalled: isVscodeBridgeInstalled(),
       activeWorkspace: this.activeWorkspace,
       pinnedSessionId: null,
     };
     this.emitStatus();
+  }
+
+  private pinMatchingAdapter(session: DiscoveredSession | null, hydrateJsonl: boolean): void {
+    this.antigravityAdapter?.pinFile(
+      session?.agent === 'antigravity' ? session.sessionFilePath : null,
+      hydrateJsonl
+    );
+    this.claudeCodeAdapter?.pinFile(
+      session?.agent === 'claude-code' ? session.sessionFilePath : null,
+      hydrateJsonl
+    );
+    this.codexAdapter?.pinFile(
+      session?.agent === 'codex' ? session.sessionFilePath : null,
+      hydrateJsonl
+    );
+    this.zadloopAdapter?.pinFile(
+      session?.agent === 'zadloop' ? session.sessionFilePath : null
+    );
+
+    const ocLoc =
+      session?.agent === 'opencode'
+        ? parseSqliteSessionLocator(session.sessionFilePath)
+        : null;
+    this.opencodeAdapter?.pinSession(ocLoc?.dbPath ?? null, ocLoc?.sessionId ?? null);
+
+    const hermesLoc =
+      session?.agent === 'hermes'
+        ? parseSqliteSessionLocator(session.sessionFilePath)
+        : null;
+    this.hermesAdapter?.pinSession(hermesLoc?.dbPath ?? null, hermesLoc?.sessionId ?? null);
+
+    const zcodeLoc =
+      session?.agent === 'zcode'
+        ? parseSqliteSessionLocator(session.sessionFilePath)
+        : null;
+    this.zcodeAdapter?.pinSession(zcodeLoc?.dbPath ?? null, zcodeLoc?.sessionId ?? null);
+  }
+
+  private toggleSqliteAdapter(
+    key: 'opencode' | 'hermes' | 'zcode',
+    enabled: boolean,
+    factory: () => SqliteSessionAdapter
+  ): void {
+    const field =
+      key === 'opencode'
+        ? 'opencodeAdapter'
+        : key === 'hermes'
+          ? 'hermesAdapter'
+          : 'zcodeAdapter';
+
+    if (enabled) {
+      if (!this[field]) {
+        const adapter = factory();
+        this[field] = adapter;
+        adapter.start();
+      }
+    } else if (this[field]) {
+      this[field]?.stop();
+      this[field] = null;
+      this.updateAdapterState(key, 'off');
+    }
   }
 
   private toggleSessionAdapter(
@@ -708,12 +1079,26 @@ export class AgentOrchestrator {
     return (
       this.status.antigravity === 'connected' ||
       this.status.claudeCode === 'connected' ||
-      this.status.codex === 'connected'
+      this.status.codex === 'connected' ||
+      this.status.opencode === 'connected' ||
+      this.status.hermes === 'connected' ||
+      this.status.zadloop === 'connected' ||
+      this.status.zcode === 'connected' ||
+      this.status.vscode === 'connected'
     );
   }
 
   private updateAdapterState(
-    key: 'antigravity' | 'claudeCode' | 'codex' | 'universalFs',
+    key:
+      | 'antigravity'
+      | 'claudeCode'
+      | 'codex'
+      | 'opencode'
+      | 'hermes'
+      | 'zadloop'
+      | 'zcode'
+      | 'vscode'
+      | 'universalFs',
     state: AdapterState
   ): void {
     if (this.status[key] !== state) {
@@ -784,12 +1169,90 @@ export class AgentOrchestrator {
     this.reconcileTimers.set(key, timer);
   }
 
+  private isSameWorkspace(a: string, b: string): boolean {
+    return normalizePathKey(resolve(a)) === normalizePathKey(resolve(b));
+  }
+
+  private isPathInsideWorkspace(filePath: string, workspacePath: string): boolean {
+    const resolvedFile = normalizePathKey(resolve(filePath));
+    const activeNorm = normalizePathKey(resolve(workspacePath));
+    return (
+      resolvedFile === activeNorm ||
+      resolvedFile.startsWith(activeNorm + '/') ||
+      resolvedFile.startsWith(activeNorm + '\\')
+    );
+  }
+
+  private resolveEventWorkspace(evt: ShowCodeEventInput): string | null {
+    if ('workspacePath' in evt && evt.workspacePath) {
+      const resolved = resolve(evt.workspacePath);
+      if (!isUnsafeWorkspaceRoot(resolved) && !isExternalDependencyOrCachePath(resolved)) {
+        return resolved;
+      }
+    }
+    if ('filePath' in evt && evt.filePath) {
+      if (isInternalAgentPath(evt.filePath) || isExternalDependencyOrCachePath(evt.filePath)) {
+        return null;
+      }
+      if (this.activeWorkspace && this.isPathInsideWorkspace(evt.filePath, this.activeWorkspace)) {
+        return resolve(this.activeWorkspace);
+      }
+      const detected = detectProjectRoot(evt.filePath);
+      if (detected && !isUnsafeWorkspaceRoot(detected)) {
+        return resolve(detected);
+      }
+      const parentDir = dirname(resolve(evt.filePath));
+      if (!isUnsafeWorkspaceRoot(parentDir) && !isExternalDependencyOrCachePath(parentDir)) {
+        return parentDir;
+      }
+      return null;
+    }
+    return this.lastWorkspaceByAgent.get(evt.agent) ?? null;
+  }
+
+  private maybeEmitActivityPrompt(
+    targetWorkspacePath: string,
+    targetAgent: AgentKind,
+    evt: ShowCodeEventInput
+  ): void {
+    const resolvedTarget = resolve(targetWorkspacePath);
+    const key = `${normalizePathKey(resolvedTarget)}|${targetAgent}`;
+    const now = Date.now();
+    const prevAt = this.lastPromptEmitAt.get(key) ?? 0;
+    if (now - prevAt < 4000) return;
+    this.lastPromptEmitAt.set(key, now);
+    if (this.lastPromptEmitAt.size > 100) {
+      const oldest = this.lastPromptEmitAt.keys().next().value;
+      if (oldest) this.lastPromptEmitAt.delete(oldest);
+    }
+
+    let summary: string | undefined;
+    if ('filePath' in evt && evt.filePath) {
+      summary = basename(evt.filePath);
+    } else if (evt.type === 'agent:status') {
+      summary = evt.message;
+    } else if (evt.type === 'turn:start') {
+      summary = evt.promptSummary;
+    }
+
+    eventBus.emitEvent({
+      type: 'workspace:activity-prompt',
+      agent: targetAgent,
+      workspacePath: this.activeWorkspace ?? resolvedTarget,
+      targetWorkspacePath: resolvedTarget,
+      targetWorkspaceName: basename(resolvedTarget) || resolvedTarget,
+      targetAgent,
+      summary,
+    });
+  }
+
   private handleIncomingEvents(
     events: ShowCodeEventInput[],
     source: string,
     options?: { skipReconcile?: boolean }
   ): void {
     const mode = this.currentSettings?.connectionMode ?? 'auto';
+    const isolationMode = this.currentSettings?.sessionIsolationMode ?? 'by-project';
     const pinnedAgent = this.pinnedSessionId
       ? (this.sessionRegistry.get(this.pinnedSessionId)?.agent ??
           this.discoveredSessions.find((s) => s.id === this.pinnedSessionId)?.agent ??
@@ -797,17 +1260,57 @@ export class AgentOrchestrator {
       : null;
 
     for (const evt of events) {
-      if (pinnedAgent && source !== 'universal-fs' && evt.agent !== pinnedAgent) {
-        continue;
-      }
-
       if (evt.type === 'workspace:detected') {
         if (
-          evt.workspacePath &&
-          !isExternalDependencyOrCachePath(evt.workspacePath) &&
-          (mode === 'auto' || !this.activeWorkspace)
+          !evt.workspacePath ||
+          isExternalDependencyOrCachePath(evt.workspacePath) ||
+          isUnsafeWorkspaceRoot(evt.workspacePath)
         ) {
-          this.selectWorkspace(evt.workspacePath, evt.agent);
+          continue;
+        }
+        const resolvedWs = resolve(evt.workspacePath);
+        if (evt.agent !== 'universal-fs') {
+          this.lastWorkspaceByAgent.set(evt.agent, resolvedWs);
+        }
+
+        if (!this.activeWorkspace) {
+          if (mode === 'auto' || evt.hydrated) {
+            this.selectWorkspace(resolvedWs, evt.agent, {
+              preserveCache: Boolean(evt.hydrated),
+            });
+          }
+          continue;
+        }
+
+        if (!this.isSameWorkspace(resolvedWs, this.activeWorkspace)) {
+          if (!evt.hydrated && source !== 'universal-fs' && evt.agent !== 'universal-fs') {
+            this.maybeEmitActivityPrompt(resolvedWs, evt.agent, evt);
+          }
+          continue;
+        }
+
+        if (pinnedAgent && source !== 'universal-fs' && evt.agent !== pinnedAgent) {
+          if (!evt.hydrated && evt.agent !== 'universal-fs') {
+            this.maybeEmitActivityPrompt(resolvedWs, evt.agent, evt);
+          }
+          continue;
+        }
+
+        if (
+          isolationMode === 'by-project-and-agent' &&
+          this.activeAgent &&
+          evt.agent !== this.activeAgent &&
+          evt.agent !== 'universal-fs' &&
+          source !== 'universal-fs'
+        ) {
+          if (!evt.hydrated) {
+            this.maybeEmitActivityPrompt(resolvedWs, evt.agent, evt);
+          }
+          continue;
+        }
+
+        if (this.activeAgent === null && evt.agent !== 'universal-fs') {
+          this.activeAgent = evt.agent;
         }
         continue;
       }
@@ -815,10 +1318,7 @@ export class AgentOrchestrator {
       if ('filePath' in evt && evt.filePath) {
         if (
           isInternalAgentPath(evt.filePath) &&
-          (!this.activeWorkspace ||
-            !resolve(evt.filePath)
-              .toLowerCase()
-              .startsWith(resolve(this.activeWorkspace).toLowerCase()))
+          (!this.activeWorkspace || !this.isPathInsideWorkspace(evt.filePath, this.activeWorkspace))
         ) {
           continue;
         }
@@ -832,76 +1332,83 @@ export class AgentOrchestrator {
             continue;
           }
         }
+      }
 
-        if (
-          (mode === 'picker-auto' || mode === 'manual' || this.pinnedSessionId !== null) &&
-          this.activeWorkspace &&
-          !resolve(evt.filePath)
-            .toLowerCase()
-            .startsWith(resolve(this.activeWorkspace).toLowerCase())
-        ) {
+      const eventWs = this.resolveEventWorkspace(evt);
+      if (eventWs && evt.agent !== 'universal-fs') {
+        this.lastWorkspaceByAgent.set(evt.agent, eventWs);
+      }
+
+      if (!this.activeWorkspace) {
+        if (eventWs && (mode === 'auto' || evt.hydrated)) {
+          this.selectWorkspace(eventWs, evt.agent, {
+            preserveCache: Boolean(evt.hydrated),
+          });
+        }
+      } else {
+        if (eventWs && !this.isSameWorkspace(eventWs, this.activeWorkspace)) {
+          if (!evt.hydrated && source !== 'universal-fs' && evt.agent !== 'universal-fs') {
+            const isReadOnlyFile =
+              'filePath' in evt &&
+              evt.filePath &&
+              (evt.type === 'file:read' ||
+                (evt.type === 'file:open' && evt.mode === 'read'));
+            if (isReadOnlyFile && evt.agent === this.activeAgent) {
+              eventBus.emitEvent({
+                type: 'workspace:external-read',
+                agent: evt.agent,
+                workspacePath: this.activeWorkspace,
+                externalWorkspacePath: eventWs,
+                externalWorkspaceName: basename(eventWs) || eventWs,
+                filePath: evt.filePath,
+                lineStart:
+                  evt.type === 'file:read' ? evt.lineStart : evt.lineRange?.start,
+                lineEnd:
+                  evt.type === 'file:read' ? evt.lineEnd : evt.lineRange?.end,
+              });
+            } else {
+              this.maybeEmitActivityPrompt(eventWs, evt.agent, evt);
+            }
+          }
+          continue;
+        }
+
+        if (pinnedAgent && source !== 'universal-fs' && evt.agent !== pinnedAgent) {
+          if (!evt.hydrated && evt.agent !== 'universal-fs') {
+            this.maybeEmitActivityPrompt(eventWs ?? this.activeWorkspace, evt.agent, evt);
+          }
           continue;
         }
 
         if (
-          mode === 'auto' &&
-          !isInternalAgentPath(evt.filePath) &&
-          !isExternalDependencyOrCachePath(evt.filePath)
+          isolationMode === 'by-project-and-agent' &&
+          this.activeAgent &&
+          evt.agent !== this.activeAgent &&
+          evt.agent !== 'universal-fs' &&
+          source !== 'universal-fs'
         ) {
-          const resolvedFile = normalizePathKey(resolve(evt.filePath));
-          const activeNorm = this.activeWorkspace
-            ? normalizePathKey(resolve(this.activeWorkspace))
-            : null;
-          const isInsideActive =
-            activeNorm !== null &&
-            (resolvedFile === activeNorm ||
-              resolvedFile.startsWith(activeNorm + '/') ||
-              resolvedFile.startsWith(activeNorm + '\\'));
-          if (!this.activeWorkspace || (this.pinnedSessionId === null && !isInsideActive)) {
-            const detectedRoot = detectProjectRoot(evt.filePath);
-            if (!this.activeWorkspace) {
-              if (detectedRoot !== null) {
-                this.selectWorkspace(detectedRoot, evt.agent, {
-                  preserveCache: Boolean(evt.hydrated),
-                });
-              }
-            } else if (
-              this.pinnedSessionId === null &&
-              detectedRoot !== null &&
-              normalizePathKey(detectedRoot) !== activeNorm
-            ) {
-              if (
-                evt.type === 'file:read' ||
-                (evt.type === 'file:open' && evt.mode === 'read')
-              ) {
-                eventBus.emitEvent({
-                  type: 'workspace:external-read',
-                  agent: evt.agent,
-                  workspacePath: this.activeWorkspace,
-                  externalWorkspacePath: detectedRoot,
-                  externalWorkspaceName: basename(detectedRoot) || detectedRoot,
-                  filePath: evt.filePath,
-                  lineStart:
-                    evt.type === 'file:read' ? evt.lineStart : evt.lineRange?.start,
-                  lineEnd:
-                    evt.type === 'file:read' ? evt.lineEnd : evt.lineRange?.end,
-                });
-                continue;
-              }
-              if (
-                evt.type === 'file:edit:apply' ||
-                evt.type === 'file:create' ||
-                evt.type === 'file:edit:start' ||
-                (evt.type === 'file:open' && evt.mode === 'edit')
-              ) {
-                this.selectWorkspace(detectedRoot, evt.agent, {
-                  preserveCache: Boolean(evt.hydrated),
-                });
-              }
-            }
+          if (!evt.hydrated) {
+            this.maybeEmitActivityPrompt(eventWs ?? this.activeWorkspace, evt.agent, evt);
           }
+          continue;
         }
 
+        if (
+          !eventWs &&
+          this.activeAgent &&
+          evt.agent !== this.activeAgent &&
+          evt.agent !== 'universal-fs' &&
+          source !== 'universal-fs'
+        ) {
+          continue;
+        }
+
+        if (this.activeAgent === null && evt.agent !== 'universal-fs') {
+          this.activeAgent = evt.agent;
+        }
+      }
+
+      if ('filePath' in evt && evt.filePath) {
         if (
           !options?.skipReconcile &&
           !evt.hydrated &&
@@ -917,7 +1424,7 @@ export class AgentOrchestrator {
                 ? evt.content
                 : undefined;
           this.markAgentHandled(evt.filePath, content);
-          if (content !== undefined) {
+          if (content !== undefined && evt.agent !== 'vscode') {
             this.scheduleDiskReconcile(evt.filePath, evt.agent, content);
           }
         }
@@ -926,11 +1433,23 @@ export class AgentOrchestrator {
       if (source === 'local-api' && evt.agent === 'claude-code') {
         this.updateAdapterState('claudeCode', 'connected');
       }
+      if (source === 'local-api' && evt.agent === 'vscode') {
+        if (this.status.vscode === 'off') {
+          continue;
+        }
+        this.updateAdapterState('vscode', 'connected');
+      }
 
-      eventBus.emitEvent({
+      const candidateWs = evt.workspacePath ?? this.activeWorkspace ?? undefined;
+      const safeWs = candidateWs && !isUnsafeWorkspaceRoot(candidateWs) ? candidateWs : undefined;
+      const resolvedEvent: ShowCodeEventInput = {
         ...evt,
-        workspacePath: evt.workspacePath ?? this.activeWorkspace ?? undefined,
-      });
+        workspacePath: safeWs,
+      };
+      if (!resolvedEvent.hydrated && (resolvedEvent.agent === 'vscode' || resolvedEvent.agent === 'universal-fs')) {
+        this.localRecorder.recordEvents([resolvedEvent]);
+      }
+      eventBus.emitEvent(resolvedEvent);
     }
   }
 }

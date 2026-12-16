@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { homedir } from 'node:os';
 import type { CliAgentId, CliInstallStreamEvent } from '../../shared/types/ipc.ts';
+import { invalidateCliToolsCache } from './conptyManager.ts';
 
 /**
  * Removes ANSI CSI/OSC control sequences so streamed installer logs remain legible plain text.
@@ -150,6 +151,7 @@ class CliInstaller {
     proc.on('close', (code) => {
       if (this.active.get(agent) !== proc) return;
       this.active.delete(agent);
+      invalidateCliToolsCache();
       this.emit({
         agent,
         kind: 'done',

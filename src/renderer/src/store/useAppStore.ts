@@ -12,6 +12,8 @@ import type {
   CliAgentId,
   CliChatStreamEvent,
   CliExecutionMode,
+  CodeGuardIssue,
+  CodeGuardReport,
   DiscoveredSession,
   DockSplitState,
   GitFileNumstat,
@@ -23,6 +25,11 @@ import { computeNetLineDiff } from '../../../shared/lib/diffEngine';
 import { normalizePathForMatch } from '../lib/fileLabels';
 import { applyThemeToDocument, THEMES } from '../styles/themes';
 import { playFileOpen, playTaskComplete } from '../lib/soundEngine';
+import {
+  computeFocusRange,
+  computeInstantLiveDiff,
+  type LiveSpotlightState,
+} from '../lib/liveSpotlight';
 
 export interface CliChatMessage {
   id: string;
@@ -48,6 +55,8 @@ export interface CliChatConversation {
 
 const CLI_CHAT_HISTORY_STORAGE_KEY = 'showcode.cliChatHistory.v1';
 
+const VALID_CLI_CHAT_AGENTS = new Set<string>(['claude', 'codex', 'agy', 'opencode', 'hermes']);
+
 function loadSavedCliChatHistory(): CliChatConversation[] {
   try {
     if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
@@ -56,7 +65,11 @@ function loadSavedCliChatHistory(): CliChatConversation[] {
     const raw = localStorage.getItem(CLI_CHAT_HISTORY_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as CliChatConversation[]).slice(0, 40) : [];
+    return Array.isArray(parsed)
+      ? (parsed as CliChatConversation[])
+          .filter((c) => c && VALID_CLI_CHAT_AGENTS.has(String(c.agent)))
+          .slice(0, 40)
+      : [];
   } catch {
     return [];
   }
@@ -137,6 +150,7 @@ export interface EditorTab {
   linesAdded: number;
   linesRemoved: number;
   readRange?: { start: number; end: number };
+  liveSpotlight?: LiveSpotlightState | null;
 }
 
 export interface TerminalLine {
@@ -169,6 +183,24 @@ export interface ProjectSwitchNotice {
   toName: string;
   workspacePath: string;
   agent: AgentKind;
+  timestamp: number;
+}
+
+export interface IncomingActivityPrompt {
+  targetWorkspacePath: string;
+  targetWorkspaceName: string;
+  targetAgent: AgentKind;
+  summary?: string;
+  timestamp: number;
+}
+
+export interface CodeGuardLiveAlert {
+  id: string;
+  filePath: string;
+  relativePath: string;
+  issue: CodeGuardIssue;
+  totalInFile: number;
+  isSecurityError: boolean;
   timestamp: number;
 }
 
@@ -296,9 +328,37 @@ function nextJobId(prefix: string): string {
   return `${prefix}_${Date.now()}_${jobSeq}`;
 }
 
+let liveSpotlightSeq = 0;
+
+const liveGuardAuditTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const lastGuardAlertIdByFile = new Map<string, string>();
+
 function extractFileName(filePath: string): string {
   const parts = filePath.split(/[/\\]/);
   return parts[parts.length - 1] || filePath;
+}
+
+function isUnsafeRendererWorkspace(path: string | null | undefined): boolean {
+  if (!path) return true;
+  const trimmed = path.trim();
+  if (!trimmed) return true;
+  const slash = trimmed.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!slash || slash === '/' || /^[a-z]:$/i.test(slash)) return true;
+  if (/^[a-z]:\/users\/[^/]+$/i.test(slash) || /^\/(home|users)\/[^/]+$/i.test(slash)) {
+    return true;
+  }
+  const lower = slash.toLowerCase();
+  if (
+    lower.endsWith('/showcode/scratch') ||
+    lower.endsWith('/.showcode/scratch') ||
+    lower.endsWith('/onedrive') ||
+    lower.endsWith('/appdata') ||
+    lower.endsWith('/appdata/local') ||
+    lower.endsWith('/appdata/roaming')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function guessLanguage(filePath: string): string {
@@ -393,6 +453,68 @@ function mergeAppSettings(prev: AppSettings, patch: Partial<AppSettings>): AppSe
     sessionPickerShowTurns:
       patch.sessionPickerShowTurns ?? prev.sessionPickerShowTurns ?? true,
     cliChatPosition: patch.cliChatPosition ?? prev.cliChatPosition ?? 'right',
+    vscodeBridge: (() => {
+      const base = prev.vscodeBridge ?? DEFAULT_SETTINGS.vscodeBridge;
+      const merged = {
+        ...base,
+        ...(patch.vscodeBridge ?? {}),
+      };
+      if (typeof merged.spotlightDimming !== 'boolean') {
+        merged.spotlightDimming = true;
+      }
+      if (merged.spotlightScope !== 'function' && merged.spotlightScope !== 'line') {
+        merged.spotlightScope = 'function';
+      }
+      return merged;
+    })(),
+    localSessions: (() => {
+      const base = prev.localSessions ?? DEFAULT_SETTINGS.localSessions;
+      const merged = {
+        ...base,
+        ...(patch.localSessions ?? {}),
+      };
+      const mins = Number(merged.idleMinutes);
+      merged.idleMinutes = Number.isFinite(mins)
+        ? Math.max(1, Math.min(1440, Math.round(mins)))
+        : 30;
+      return merged;
+    })(),
+    codeGuard: (() => {
+      const base = prev.codeGuard ?? DEFAULT_SETTINGS.codeGuard;
+      const merged = {
+        ...base,
+        ...(patch.codeGuard ?? {}),
+      };
+      const clampNum = (val: unknown, def: number, min: number, max: number) => {
+        const n = Number(val);
+        return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : def;
+      };
+      merged.enabled = typeof merged.enabled === 'boolean' ? merged.enabled : true;
+      merged.liveScanEnabled =
+        typeof merged.liveScanEnabled === 'boolean' ? merged.liveScanEnabled : true;
+      merged.excludeMetaAndGenerated =
+        typeof merged.excludeMetaAndGenerated === 'boolean'
+          ? merged.excludeMetaAndGenerated
+          : true;
+      merged.liveAlertMode =
+        merged.liveAlertMode === 'toast-all' ? 'toast-all' : 'quiet-security-only';
+      merged.promptLanguage = merged.promptLanguage === 'ar' ? 'ar' : 'en';
+      merged.maxFileLinesWarn = clampNum(merged.maxFileLinesWarn, 400, 100, 5000);
+      merged.maxFileLinesError = clampNum(
+        merged.maxFileLinesError,
+        700,
+        merged.maxFileLinesWarn + 50,
+        10000
+      );
+      merged.maxFunctionLines = clampNum(merged.maxFunctionLines, 70, 15, 500);
+      merged.maxNestingDepth = clampNum(merged.maxNestingDepth, 5, 2, 15);
+      merged.maxParameters = clampNum(merged.maxParameters, 6, 2, 20);
+      merged.maxFanOut = clampNum(merged.maxFanOut, 15, 3, 100);
+      merged.disabledRules = Array.isArray(merged.disabledRules)
+        ? merged.disabledRules
+        : [];
+      return merged;
+    })(),
   };
 }
 
@@ -425,6 +547,7 @@ interface AppStoreState {
   activityCollapsed: boolean;
   workspaceSnapshots: Record<string, SessionSnapshot>;
   projectSwitchNotice: ProjectSwitchNotice | null;
+  incomingActivityPrompt: IncomingActivityPrompt | null;
   externalProjectReads: Record<string, ExternalProjectReadGroup>;
   multiSessionPromptDismissed: boolean;
   gitDiffStats: Record<string, GitFileNumstat>;
@@ -433,6 +556,12 @@ interface AppStoreState {
   projectGraphOpen: boolean;
   projectGraphMode: 'visual' | 'tree';
   projectGraphFocusFile: string | null;
+  codeGuardOpen: boolean;
+  codeGuardFocusFile: string | null;
+  codeGuardReport: CodeGuardReport | null;
+  codeGuardLoading: boolean;
+  codeGuardFileIssues: Record<string, CodeGuardIssue[]>;
+  codeGuardLiveAlert: CodeGuardLiveAlert | null;
   diffViewOpen: boolean;
   diffLayout: DiffLayoutMode;
   diffScope: DiffScopeMode;
@@ -496,6 +625,7 @@ interface AppStoreState {
   setActiveTab: (tabId: string, userInitiated?: boolean) => void;
   closeTab: (tabId: string) => void;
   consumeTabJob: (tabId: string, jobId: string, settledContent?: string) => void;
+  clearTabLiveSpotlight: (tabId: string, tick?: number) => void;
   resetSession: () => void;
   setTerminalOpen: (open: boolean) => void;
   setManualPausedFollow: (paused: boolean) => void;
@@ -506,6 +636,8 @@ interface AppStoreState {
   setExplorerCollapsed: (collapsed: boolean) => void;
   setActivityCollapsed: (collapsed: boolean) => void;
   dismissProjectSwitchNotice: () => void;
+  dismissIncomingActivityPrompt: () => void;
+  acceptIncomingActivityPrompt: () => Promise<void>;
   dismissExternalProjectRead: (workspacePath: string) => void;
   clearExternalProjectReads: () => void;
   dismissMultiSessionPrompt: () => void;
@@ -515,6 +647,11 @@ interface AppStoreState {
   closeProjectGraph: () => void;
   setProjectGraphMode: (mode: 'visual' | 'tree') => void;
   setProjectGraphFocusFile: (filePath: string | null) => void;
+  openCodeGuard: (focusFilePath?: string | null) => void;
+  closeCodeGuard: () => void;
+  refreshCodeGuardReport: () => Promise<void>;
+  auditLiveFile: (filePath: string, content: string) => Promise<void>;
+  dismissCodeGuardLiveAlert: () => void;
   openFileFromDisk: (filePath: string) => Promise<void>;
   openChangeInDiff: (filePath: string) => void;
   setXrayEnabled: (enabled: boolean) => void;
@@ -574,6 +711,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   activityCollapsed: false,
   workspaceSnapshots: {},
   projectSwitchNotice: null,
+  incomingActivityPrompt: null,
   externalProjectReads: {},
   multiSessionPromptDismissed: false,
   gitDiffStats: {},
@@ -582,6 +720,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   projectGraphOpen: false,
   projectGraphMode: 'visual',
   projectGraphFocusFile: null,
+  codeGuardOpen: false,
+  codeGuardFocusFile: null,
+  codeGuardReport: null,
+  codeGuardLoading: false,
+  codeGuardFileIssues: {},
+  codeGuardLiveAlert: null,
   diffViewOpen: false,
   diffLayout: 'side-by-side',
   diffScope: 'session',
@@ -592,9 +736,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     antigravity: 'listening',
     claudeCode: 'listening',
     codex: 'listening',
+    opencode: 'listening',
+    hermes: 'listening',
+    zadloop: 'listening',
+    zcode: 'listening',
+    vscode: 'listening',
     universalFs: 'listening',
     localServerPort: 47821,
     claudeHooksInstalled: false,
+    vscodeBridgeInstalled: false,
     activeWorkspace: null,
     pinnedSessionId: null,
   },
@@ -609,7 +759,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   cliChatModels: {},
   cliChatDetectedModels: {},
   cliChatModes: {},
-  activeCliChatId: { claude: null, codex: null, agy: null },
+  activeCliChatId: {
+    claude: null,
+    codex: null,
+    agy: null,
+    opencode: null,
+    hermes: null,
+  },
   cliChatHistory: loadSavedCliChatHistory(),
   cliChatActiveRequestId: null,
   selectedSessionId: null,
@@ -875,7 +1031,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   resumeProjectSessionInCliChat: async (session) => {
     if (typeof window === 'undefined' || !window.showcode) return;
     const transcript = await window.showcode.readSessionChatTranscript(session.id);
-    if (!transcript) return;
+    if (
+      !transcript ||
+      transcript.agent === 'zadloop' ||
+      transcript.agent === 'zcode' ||
+      transcript.agent === 'vscode' ||
+      transcript.agent === 'universal-fs'
+    ) {
+      return;
+    }
+    const targetCliAgent: CliAgentId =
+      transcript.agent === 'claude-code'
+        ? 'claude'
+        : transcript.agent === 'antigravity'
+          ? 'agy'
+          : transcript.agent;
 
     set((state) => {
       const curAgent = state.cliChatAgent;
@@ -895,7 +1065,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         );
       }
 
-      const nextAgent = transcript.agent;
+      const nextAgent = targetCliAgent;
       const convId = `proj_${session.id}`;
       const mappedMessages: CliChatMessage[] = transcript.messages.map((m, idx) => ({
         id: `${convId}_${idx}_${m.timestamp}`,
@@ -1200,6 +1370,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }),
     })),
 
+  clearTabLiveSpotlight: (tabId, tick) =>
+    set((state) => ({
+      tabs: state.tabs.map((tab) => {
+        if (tab.id !== tabId || !tab.liveSpotlight) return tab;
+        if (tick !== undefined && tab.liveSpotlight.tick !== tick) return tab;
+        return { ...tab, liveSpotlight: null };
+      }),
+    })),
+
   setTerminalOpen: (open) => set({ terminalOpen: open }),
   resetSession: () =>
     set({
@@ -1219,7 +1398,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       gitDiffStats: {},
       projectGraphOpen: false,
       projectGraphFocusFile: null,
+      codeGuardOpen: false,
+      codeGuardFocusFile: null,
+      codeGuardReport: null,
+      codeGuardFileIssues: {},
+      codeGuardLiveAlert: null,
       diffViewOpen: false,
+      incomingActivityPrompt: null,
       externalProjectReads: {},
       agentStatus: { agent: 'antigravity', status: 'idle', message: '' },
     }),
@@ -1246,6 +1431,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setExplorerCollapsed: (collapsed) => set({ explorerCollapsed: collapsed }),
   setActivityCollapsed: (collapsed) => set({ activityCollapsed: collapsed }),
   dismissProjectSwitchNotice: () => set({ projectSwitchNotice: null }),
+  dismissIncomingActivityPrompt: () => set({ incomingActivityPrompt: null }),
+  acceptIncomingActivityPrompt: async () => {
+    const prompt = get().incomingActivityPrompt;
+    if (!prompt) return;
+    set({ incomingActivityPrompt: null });
+    await window.showcode.selectWorkspace(prompt.targetWorkspacePath, prompt.targetAgent);
+  },
   dismissExternalProjectRead: (workspacePath) =>
     set((state) => {
       const key = normalizePathForMatch(workspacePath);
@@ -1297,6 +1489,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const state = get();
     set({
       projectGraphOpen: true,
+      codeGuardOpen: false,
       projectGraphFocusFile:
         focusFilePath !== undefined ? focusFilePath : state.projectGraphFocusFile,
       projectGraphMode: mode ?? state.projectGraphMode,
@@ -1309,6 +1502,109 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   closeProjectGraph: () => set({ projectGraphOpen: false }),
   setProjectGraphMode: (mode) => set({ projectGraphMode: mode }),
   setProjectGraphFocusFile: (filePath) => set({ projectGraphFocusFile: filePath }),
+
+  openCodeGuard: (focusFilePath) => {
+    const state = get();
+    set({
+      codeGuardOpen: true,
+      projectGraphOpen: false,
+      codeGuardFocusFile:
+        focusFilePath !== undefined ? focusFilePath : null,
+    });
+    if (state.workspacePath) {
+      void get().refreshCodeGuardReport();
+    }
+  },
+
+  closeCodeGuard: () => set({ codeGuardOpen: false, codeGuardFocusFile: null }),
+
+  refreshCodeGuardReport: async () => {
+    const wp = get().workspacePath;
+    if (!wp || typeof window === 'undefined' || !window.showcode) return;
+    set({ codeGuardLoading: true });
+    try {
+      const report = await window.showcode.auditWorkspaceCodeGuard(wp);
+      if (get().workspacePath === wp) {
+        const grouped: Record<string, CodeGuardIssue[]> = {};
+        if (report) {
+          for (const iss of report.issues) {
+            const key = normalizePathForMatch(iss.filePath);
+            if (!grouped[key]) grouped[key] = [];
+            grouped[key]!.push(iss);
+          }
+        }
+        set({
+          codeGuardReport: report,
+          codeGuardFileIssues: grouped,
+          codeGuardLoading: false,
+        });
+      } else {
+        set({ codeGuardLoading: false });
+      }
+    } catch {
+      set({ codeGuardLoading: false });
+    }
+  },
+
+  auditLiveFile: async (filePath, content) => {
+    const state = get();
+    const cg = state.settings.codeGuard ?? DEFAULT_SETTINGS.codeGuard;
+    if (!cg.enabled || !cg.liveScanEnabled || typeof window === 'undefined' || !window.showcode) {
+      return;
+    }
+    try {
+      const issues = await window.showcode.auditFileCodeGuard(
+        state.workspacePath,
+        filePath,
+        content
+      );
+      const normKey = normalizePathForMatch(filePath);
+      const prevAlertId = lastGuardAlertIdByFile.get(normKey);
+
+      set((cur) => {
+        const nextMap = { ...cur.codeGuardFileIssues };
+        if (issues.length > 0) {
+          nextMap[normKey] = issues;
+        } else {
+          delete nextMap[normKey];
+        }
+        return { codeGuardFileIssues: nextMap };
+      });
+
+      if (issues.length === 0) {
+        lastGuardAlertIdByFile.delete(normKey);
+        return;
+      }
+
+      const secErr = issues.find((i) => i.category === 'security' && i.severity === 'error');
+      const topWarnOrErr =
+        secErr ??
+        issues.find((i) => i.severity === 'error') ??
+        issues.find((i) => i.severity === 'warning');
+
+      const alertCandidate =
+        cg.liveAlertMode === 'toast-all' ? topWarnOrErr : secErr;
+
+      if (alertCandidate && alertCandidate.id !== prevAlertId) {
+        lastGuardAlertIdByFile.set(normKey, alertCandidate.id);
+        set({
+          codeGuardLiveAlert: {
+            id: `${alertCandidate.id}_${Date.now()}`,
+            filePath,
+            relativePath: alertCandidate.relativePath,
+            issue: alertCandidate,
+            totalInFile: issues.length,
+            isSecurityError: Boolean(secErr),
+            timestamp: Date.now(),
+          },
+        });
+      }
+    } catch {
+      // Ignore transient IPC failure during rapid edits
+    }
+  },
+
+  dismissCodeGuardLiveAlert: () => set({ codeGuardLiveAlert: null }),
 
   openFileFromDisk: async (filePath) => {
     const state = get();
@@ -1460,6 +1756,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   ingestEventsBatch: (batch) => {
     if (batch.length === 0) return;
+    const pendingLiveAudits: Array<{ filePath: string; content: string }> = [];
     set((state) => {
       let nextEvents = state.events;
       let nextTabs = [...state.tabs];
@@ -1477,6 +1774,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       let nextCurrentTurnId = state.currentTurnId;
       let nextWorkspaceSnapshots = state.workspaceSnapshots;
       let nextProjectSwitchNotice = state.projectSwitchNotice;
+      let nextIncomingActivityPrompt = state.incomingActivityPrompt;
       let nextExternalProjectReads = state.externalProjectReads;
       let nextProjectGraphOpen = state.projectGraphOpen;
       let nextProjectGraphFocusFile = state.projectGraphFocusFile;
@@ -1491,8 +1789,83 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           state.settings.hackerMode.enabled);
 
       for (const event of batch) {
-        nextEvents = [event, ...nextEvents].slice(0, 150);
-        nextWorkspace = nextWorkspace ?? event.workspacePath ?? null;
+        if (event.type === 'workspace:activity-prompt') {
+          if (!isUnsafeRendererWorkspace(event.targetWorkspacePath)) {
+            nextIncomingActivityPrompt = {
+              targetWorkspacePath: event.targetWorkspacePath,
+              targetWorkspaceName: event.targetWorkspaceName,
+              targetAgent: event.targetAgent,
+              summary: event.summary,
+              timestamp: event.timestamp,
+            };
+          }
+          continue;
+        }
+
+        if (event.type === 'file:cursor') {
+          const normPath = normalizePathForMatch(event.filePath);
+          const idx = nextTabs.findIndex(
+            (t) => normalizePathForMatch(t.filePath) === normPath
+          );
+          if (idx >= 0) {
+            const targetTab = nextTabs[idx]!;
+            const scope = state.settings.vscodeBridge?.spotlightScope ?? 'function';
+            const lines = targetTab.renderedContent.replace(/\r\n/g, '\n').split('\n');
+            const clampedLine = Math.max(1, Math.min(lines.length, event.line));
+            const focusRange = computeFocusRange(
+              lines,
+              clampedLine,
+              scope,
+              targetTab.language
+            );
+            liveSpotlightSeq += 1;
+            nextTabs[idx] = {
+              ...targetTab,
+              liveSpotlight: {
+                tick: liveSpotlightSeq,
+                kind: 'cursor',
+                focusLine: clampedLine,
+                focusStartLine: focusRange.startLine,
+                focusEndLine: focusRange.endLine,
+                lineChanges: [],
+                deletedLineGhosts: [],
+                updatedAt: event.timestamp,
+              },
+              lastActivityAt: event.timestamp,
+            };
+            if (!state.manualPausedFollow) {
+              nextActiveTabId = targetTab.id;
+            }
+            if (!nextPaneOrder.includes(targetTab.id)) {
+              nextPaneOrder = [...nextPaneOrder, targetTab.id];
+            }
+            nextLastActivePaneId = targetTab.id;
+            nextLastActivePaneTick += 1;
+          }
+          continue;
+        }
+
+        if (
+          event.agent === 'vscode' &&
+          event.type === 'file:edit:apply' &&
+          nextEvents[0]?.agent === 'vscode' &&
+          nextEvents[0]?.type === 'file:edit:apply' &&
+          nextEvents[0]?.filePath === event.filePath &&
+          Math.abs(event.timestamp - nextEvents[0].timestamp) <= 2500
+        ) {
+          nextEvents = [
+            {
+              ...event,
+              oldContent: nextEvents[0].oldContent,
+            },
+            ...nextEvents.slice(1),
+          ];
+        } else {
+          nextEvents = [event, ...nextEvents].slice(0, 150);
+        }
+        if (!nextWorkspace && event.workspacePath && !isUnsafeRendererWorkspace(event.workspacePath)) {
+          nextWorkspace = event.workspacePath;
+        }
         const isHydrated = Boolean(event.hydrated);
 
         const upsertTab = (
@@ -1509,7 +1882,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               mode: existing.mode === 'edit' ? 'edit' : updates.mode ?? existing.mode,
               animationQueue: newJob
                 ? [...existing.animationQueue, newJob]
-                : existing.animationQueue,
+                : updates.animationQueue ?? existing.animationQueue,
               lastActivityAt: event.timestamp,
             };
             return existing.id;
@@ -1577,6 +1950,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           }
 
           case 'workspace:detected': {
+            if (isUnsafeRendererWorkspace(event.workspacePath)) {
+              break;
+            }
             const prevWs = nextWorkspace;
             const switchedWorkspace =
               Boolean(prevWs) &&
@@ -1642,6 +2018,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               nextProjectGraphFocusFile = null;
               nextProjectAnalysis = null;
               nextGitDiffStats = {};
+              lastGuardAlertIdByFile.clear();
               nextProjectSwitchNotice = {
                 fromName: extractFileName(prevWs),
                 toName: extractFileName(event.workspacePath),
@@ -1653,6 +2030,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
             nextWorkspace = event.workspacePath;
             const targetKey = normalizePathForMatch(event.workspacePath);
+            if (
+              switchedWorkspace ||
+              (nextIncomingActivityPrompt &&
+                normalizePathForMatch(nextIncomingActivityPrompt.targetWorkspacePath) === targetKey)
+            ) {
+              nextIncomingActivityPrompt = null;
+            }
             if (targetKey in nextExternalProjectReads) {
               const filtered = { ...nextExternalProjectReads };
               delete filtered[targetKey];
@@ -1736,6 +2120,27 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                   }
                 : undefined;
 
+            const vscodeOpenSpotlight: LiveSpotlightState | undefined =
+              event.agent === 'vscode' && !isHydrated && event.lineRange?.start
+                ? (() => {
+                    const lines = event.content.replace(/\r\n/g, '\n').split('\n');
+                    const clamped = Math.max(1, Math.min(lines.length, event.lineRange!.start));
+                    const scope = state.settings.vscodeBridge?.spotlightScope ?? 'function';
+                    const focusRange = computeFocusRange(lines, clamped, scope, event.language);
+                    liveSpotlightSeq += 1;
+                    return {
+                      tick: liveSpotlightSeq,
+                      kind: 'cursor',
+                      focusLine: clamped,
+                      focusStartLine: focusRange.startLine,
+                      focusEndLine: focusRange.endLine,
+                      lineChanges: [],
+                      deletedLineGhosts: [],
+                      updatedAt: event.timestamp,
+                    };
+                  })()
+                : undefined;
+
             const tabId = upsertTab(
               event.filePath,
               {
@@ -1748,6 +2153,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                 language: event.language,
                 mode: event.mode,
                 readRange: event.lineRange,
+                ...(vscodeOpenSpotlight ? { liveSpotlight: vscodeOpenSpotlight } : {}),
               },
               job
             );
@@ -1829,23 +2235,58 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                   ? gitStat.removed
                   : sessionNet.linesRemoved;
 
-            const job: TabAnimationJob | undefined = isHydrated
-              ? undefined
-              : {
-                  id: nextJobId('edit'),
-                  kind: 'edit-diff',
-                  oldContent: event.oldContent,
-                  newContent: event.newContent,
-                };
+            const isVscodeDirectMirror = event.agent === 'vscode' && !isHydrated;
+            let liveSpotlight: LiveSpotlightState | null = null;
+            if (isVscodeDirectMirror) {
+              const diff = computeInstantLiveDiff(
+                event.oldContent,
+                event.newContent,
+                event.lineStart
+              );
+              const newLines = event.newContent.replace(/\r\n/g, '\n').split('\n');
+              const scope = state.settings.vscodeBridge?.spotlightScope ?? 'function';
+              const lang = existing?.language ?? guessLanguage(event.filePath);
+              const focusRange = computeFocusRange(
+                newLines,
+                diff.focusLine,
+                scope,
+                lang
+              );
+              liveSpotlightSeq += 1;
+              liveSpotlight = {
+                tick: liveSpotlightSeq,
+                kind: 'edit',
+                focusLine: diff.focusLine,
+                focusStartLine: focusRange.startLine,
+                focusEndLine: focusRange.endLine,
+                lineChanges: diff.lineChanges,
+                deletedLineGhosts: diff.deletedLineGhosts,
+                updatedAt: event.timestamp,
+              };
+            }
+            const job: TabAnimationJob | undefined =
+              isHydrated || isVscodeDirectMirror
+                ? undefined
+                : {
+                    id: nextJobId('edit'),
+                    kind: 'edit-diff',
+                    oldContent: event.oldContent,
+                    newContent: event.newContent,
+                  };
             const tabId = upsertTab(
               event.filePath,
               {
                 content: event.newContent,
-                ...(isHydrated
-                  ? { renderedContent: event.newContent }
-                  : !existing
-                    ? { renderedContent: event.oldContent }
-                    : {}),
+                ...(isHydrated || isVscodeDirectMirror
+                  ? {
+                      renderedContent: event.newContent,
+                      animationQueue: [],
+                      liveSpotlight,
+                    }
+                  : {
+                      liveSpotlight: null,
+                      ...(!existing ? { renderedContent: event.oldContent } : {}),
+                    }),
                 mode: 'edit',
                 linesAdded: effectiveAdded,
                 linesRemoved: effectiveRemoved,
@@ -1888,6 +2329,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             nextTabs = projected.tabs;
             nextStats = projected.stats;
             nextFileTree = updateTreeNodeStatus(nextFileTree, event.filePath, 'modified');
+            if (
+              !isHydrated &&
+              (state.settings.codeGuard?.enabled ?? true) &&
+              (state.settings.codeGuard?.liveScanEnabled ?? true)
+            ) {
+              pendingLiveAudits.push({
+                filePath: event.filePath,
+                content: event.newContent,
+              });
+            }
             break;
           }
 
@@ -1952,6 +2403,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             nextTabs = projected.tabs;
             nextStats = projected.stats;
             nextFileTree = updateTreeNodeStatus(nextFileTree, event.filePath, 'created');
+            if (
+              !isHydrated &&
+              (state.settings.codeGuard?.enabled ?? true) &&
+              (state.settings.codeGuard?.liveScanEnabled ?? true)
+            ) {
+              pendingLiveAudits.push({
+                filePath: event.filePath,
+                content: event.content,
+              });
+            }
             break;
           }
 
@@ -2074,6 +2535,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         currentTurnId: nextCurrentTurnId,
         workspaceSnapshots: nextWorkspaceSnapshots,
         projectSwitchNotice: nextProjectSwitchNotice,
+        incomingActivityPrompt: nextIncomingActivityPrompt,
         externalProjectReads: nextExternalProjectReads,
         projectGraphOpen: nextProjectGraphOpen,
         projectGraphFocusFile: nextProjectGraphFocusFile,
@@ -2083,5 +2545,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         workspacePath: nextWorkspace,
       };
     });
+
+    if (pendingLiveAudits.length > 0 && typeof window !== 'undefined' && window.showcode) {
+      const latestByKey = new Map<string, { filePath: string; content: string }>();
+      for (const item of pendingLiveAudits) {
+        latestByKey.set(normalizePathForMatch(item.filePath), item);
+      }
+      for (const [key, item] of latestByKey.entries()) {
+        const prevTimer = liveGuardAuditTimers.get(key);
+        if (prevTimer) clearTimeout(prevTimer);
+        const timer = setTimeout(() => {
+          liveGuardAuditTimers.delete(key);
+          void get().auditLiveFile(item.filePath, item.content);
+        }, 350);
+        liveGuardAuditTimers.set(key, timer);
+      }
+    }
   },
 }));

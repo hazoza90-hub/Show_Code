@@ -7,6 +7,7 @@ import {
   guessLanguageFromPath,
   IGNORED_DIRS,
   isBuildArtifactPath,
+  isUnsafeWorkspaceRoot,
   safeReadTextFile,
 } from './fileSnapshotCache.ts';
 
@@ -481,18 +482,23 @@ function toExternalPackageName(specifier: string, language: string): string {
 
 export function analyzeWorkspaceProject(
   workspacePath: string,
-  maxFiles = 5000
+  maxFiles = 5000,
+  timeBudgetMs = 2500
 ): ProjectAnalysis | null {
-  if (!workspacePath || !existsSync(workspacePath)) {
+  if (!workspacePath || !existsSync(workspacePath) || isUnsafeWorkspaceRoot(workspacePath)) {
     return null;
   }
 
   const root = resolve(workspacePath);
   const collected: Array<{ fullPath: string; relPosix: string }> = [];
   let truncated = false;
+  const deadline = Date.now() + timeBudgetMs;
 
   const walk = (dirPath: string, depth: number): void => {
-    if (depth > 12) return;
+    if (truncated || depth > 12 || Date.now() > deadline) {
+      if (Date.now() > deadline) truncated = true;
+      return;
+    }
     let entries;
     try {
       entries = readdirSync(dirPath, { withFileTypes: true });
@@ -503,11 +509,18 @@ export function analyzeWorkspaceProject(
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
+      if (truncated || Date.now() > deadline) {
+        truncated = true;
+        break;
+      }
       const full = join(dirPath, entry.name);
       if (entry.isDirectory()) {
+        const lowerName = entry.name.toLowerCase();
         if (
           IGNORED_DIRS.has(entry.name) ||
-          BUILD_ARTIFACT_DIRS.has(entry.name.toLowerCase()) ||
+          lowerName === 'appdata' ||
+          lowerName === 'onedrive' ||
+          BUILD_ARTIFACT_DIRS.has(lowerName) ||
           entry.name.startsWith('.')
         ) {
           continue;
@@ -518,7 +531,7 @@ export function analyzeWorkspaceProject(
         if (isBuildArtifactPath(full)) continue;
         if (collected.length >= maxFiles) {
           truncated = true;
-          return;
+          break;
         }
         const relPosix = relative(root, full).replace(/\\/g, '/');
         collected.push({ fullPath: full, relPosix });
@@ -553,7 +566,12 @@ export function analyzeWorkspaceProject(
 
   let totalLines = 0;
 
+  const readDeadline = deadline + 1500;
   for (const item of collected) {
+    if (Date.now() > readDeadline) {
+      truncated = true;
+      break;
+    }
     const text = safeReadTextFile(item.fullPath);
     if (text === null) continue;
 

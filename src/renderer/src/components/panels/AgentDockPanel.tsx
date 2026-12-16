@@ -16,7 +16,7 @@ import type { CliAgentId, CliToolStatus } from '../../../../shared/types/ipc';
 import { useAppStore } from '../../store/useAppStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { maskPath } from '../../lib/privacyMask';
-import { AgentLogo } from '../common/AgentLogo';
+import { AgentLogo, getCliAgentMeta } from '../common/AgentLogo';
 import { EmbeddedCliTerminal } from './EmbeddedCliTerminal';
 
 export function AgentDockPanel() {
@@ -46,11 +46,11 @@ export function AgentDockPanel() {
     Math.max(280, dragWidth ?? settings.agentDock.width ?? 420)
   );
 
-  const refreshCliTools = useCallback(async () => {
+  const refreshCliTools = useCallback(async (forceRefresh = false) => {
     if (!window.showcode) return;
     setCliLoading(true);
     try {
-      const res = await window.showcode.checkAgentCliTools();
+      const res = await window.showcode.checkAgentCliTools(forceRefresh);
       setCliTools(res);
     } finally {
       setCliLoading(false);
@@ -71,28 +71,12 @@ export function AgentDockPanel() {
   }
 
   const activeStatus = cliTools.find((item) => item.id === activeCliAgent) ?? null;
-  const fallbackInstallCmd =
-    activeCliAgent === 'claude'
-      ? 'npm install -g @anthropic-ai/claude-code'
-      : activeCliAgent === 'codex'
-        ? 'npm install -g @openai/codex'
-        : typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent)
-          ? 'irm https://antigravity.google/cli/install.ps1 | iex'
-          : 'curl -fsSL https://antigravity.google/cli/install.sh | sh';
-  const effectiveInstallCommand = activeStatus?.installCommand ?? fallbackInstallCmd;
+  const agentMeta = getCliAgentMeta(activeCliAgent);
+  const effectiveInstallCommand =
+    activeStatus?.installCommand ?? agentMeta.installCommand;
   const cleanDocsUrl = activeStatus?.docsUrl?.replace(/\.md$/i, '') ?? null;
-  const cliTitle =
-    activeCliAgent === 'claude'
-      ? 'Claude Code CLI'
-      : activeCliAgent === 'codex'
-        ? 'OpenAI Codex CLI'
-        : 'Antigravity CLI (agy)';
-  const logoAgent =
-    activeCliAgent === 'claude'
-      ? 'claude-code'
-      : activeCliAgent === 'codex'
-        ? 'codex'
-        : 'antigravity';
+  const cliTitle = agentMeta.fullName;
+  const logoAgent = agentMeta.logoAgent;
 
   const maskedWorkspace = workspacePath
     ? maskPath(workspacePath, settings.studio.privacyMasking)
@@ -240,7 +224,7 @@ export function AgentDockPanel() {
                 type="button"
                 onClick={() => {
                   setInstallingTool(null);
-                  void refreshCliTools();
+                  void refreshCliTools(true);
                 }}
                 className="rounded border px-2 py-0.5 text-[10px] font-semibold"
                 style={{
@@ -439,7 +423,7 @@ export function AgentDockPanel() {
                 <button
                   type="button"
                   disabled={cliLoading}
-                  onClick={() => void refreshCliTools()}
+                  onClick={() => void refreshCliTools(true)}
                   className="flex items-center justify-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold hover:opacity-90"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',

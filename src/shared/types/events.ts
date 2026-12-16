@@ -1,10 +1,15 @@
-export type AgentKind =
+export type SessionAgentKind =
   | 'antigravity'
   | 'claude-code'
   | 'codex'
-  | 'universal-fs'
-  | 'generic'
-  | 'demo';
+  | 'opencode'
+  | 'hermes'
+  | 'zadloop'
+  | 'zcode'
+  | 'vscode'
+  | 'universal-fs';
+
+export type AgentKind = SessionAgentKind | 'generic' | 'demo';
 
 export type AgentStatusState =
   | 'idle'
@@ -69,6 +74,15 @@ export type ShowCodeEventPayload =
       linesAdded: number;
       linesRemoved: number;
       hunks?: DiffHunk[];
+      lineStart?: number;
+      lineEnd?: number;
+    }
+  | {
+      type: 'file:cursor';
+      filePath: string;
+      line: number;
+      endLine?: number;
+      column?: number;
     }
   | {
       type: 'file:create';
@@ -128,6 +142,13 @@ export type ShowCodeEventPayload =
       filePath: string;
       lineStart?: number;
       lineEnd?: number;
+    }
+  | {
+      type: 'workspace:activity-prompt';
+      targetWorkspacePath: string;
+      targetWorkspaceName: string;
+      targetAgent: AgentKind;
+      summary?: string;
     };
 
 export type ShowCodeEvent = BaseEvent & ShowCodeEventPayload;

@@ -6,6 +6,8 @@ import {
   type CliChatSendRequest,
   type CliChatStreamEvent,
   type CliInstallStreamEvent,
+  type CodeGuardIssue,
+  type CodeGuardReport,
   type DiscoveredSession,
   type DockSplitRequest,
   type PtyDataPayload,
@@ -15,7 +17,7 @@ import {
   type SessionLoadResult,
   type ShowCodeAPI,
 } from '../shared/types/ipc';
-import type { ShowCodeEvent } from '../shared/types/events';
+import type { AgentKind, ShowCodeEvent } from '../shared/types/events';
 import type { AppSettings } from '../shared/types/settings';
 
 const api: ShowCodeAPI = {
@@ -36,14 +38,24 @@ const api: ShowCodeAPI = {
   updateSettings: (patch: Partial<AppSettings>) =>
     ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_UPDATE, patch),
   pickWorkspaceFolder: () => ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_PICK_FOLDER),
-  selectWorkspace: (folderPath: string) =>
-    ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_SELECT, folderPath),
+  selectWorkspace: (folderPath: string, agentHint?: AgentKind) =>
+    ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_SELECT, folderPath, agentHint),
   getGitDiffStats: (workspacePath: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_GET_GIT_STATS, workspacePath),
   analyzeWorkspace: (workspacePath: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_ANALYZE, workspacePath),
   inspectFileXray: (workspacePath: string | null, filePath: string, content: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_INSPECT_XRAY, workspacePath, filePath, content),
+  auditWorkspaceCodeGuard: (workspacePath: string): Promise<CodeGuardReport | null> =>
+    ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_AUDIT_WORKSPACE, workspacePath),
+  auditFileCodeGuard: (
+    workspacePath: string | null,
+    filePath: string,
+    content: string
+  ): Promise<CodeGuardIssue[]> =>
+    ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_AUDIT_FILE, workspacePath, filePath, content),
+  initProjectRulesFile: (workspacePath: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_INIT_PROJECT_RULES, workspacePath),
   revealInExplorer: (filePath: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.FILE_REVEAL, filePath),
   readFileForView: (filePath: string) =>
@@ -153,6 +165,11 @@ const api: ShowCodeAPI = {
   installClaudeHooks: () => ipcRenderer.invoke(IPC_CHANNELS.HOOKS_INSTALL_CLAUDE),
   uninstallClaudeHooks: () =>
     ipcRenderer.invoke(IPC_CHANNELS.HOOKS_UNINSTALL_CLAUDE),
+  installVscodeBridge: () => ipcRenderer.invoke(IPC_CHANNELS.VSCODE_BRIDGE_INSTALL),
+  uninstallVscodeBridge: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.VSCODE_BRIDGE_UNINSTALL),
+  startNewLocalSession: (workspacePath?: string | null) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LOCAL_SESSION_START_NEW, workspacePath),
   triggerDemo: () => ipcRenderer.invoke(IPC_CHANNELS.DEMO_TRIGGER),
   onEvent: (callback) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: ShowCodeEvent) => {
@@ -163,7 +180,8 @@ const api: ShowCodeAPI = {
       ipcRenderer.removeListener(IPC_CHANNELS.EVENT_STREAM, handler);
     };
   },
-  checkAgentCliTools: () => ipcRenderer.invoke(IPC_CHANNELS.AGENT_CLI_CHECK),
+  checkAgentCliTools: (forceRefresh?: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.AGENT_CLI_CHECK, forceRefresh),
   startAgentPty: (req: PtyStartRequest) =>
     ipcRenderer.invoke(IPC_CHANNELS.AGENT_PTY_START, req),
   writeAgentPty: (sessionId: string, data: string) => {

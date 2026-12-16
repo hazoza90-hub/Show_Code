@@ -38,7 +38,13 @@ import type { CliChatPosition } from '../../../../shared/types/settings';
 import { useAppStore } from '../../store/useAppStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { maskPath } from '../../lib/privacyMask';
-import { AgentLogo, getAgentDisplayName } from '../common/AgentLogo';
+import {
+  AgentLogo,
+  CLI_AGENT_ITEMS,
+  cliAgentToLogoKind,
+  getAgentDisplayName,
+  getCliAgentMeta,
+} from '../common/AgentLogo';
 import { EmbeddedCliTerminal } from './EmbeddedCliTerminal';
 
 interface CliChatPanelProps {
@@ -46,16 +52,6 @@ interface CliChatPanelProps {
   side?: 'left' | 'right';
   sizePx?: number;
 }
-
-const AGENT_OPTIONS: Array<{
-  id: CliAgentId;
-  logoAgent: 'claude-code' | 'codex' | 'antigravity';
-  label: string;
-}> = [
-  { id: 'claude', logoAgent: 'claude-code', label: 'Claude' },
-  { id: 'codex', logoAgent: 'codex', label: 'Codex' },
-  { id: 'agy', logoAgent: 'antigravity', label: 'AGY' },
-];
 
 function formatRelTime(ts: number): string {
   const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -118,9 +114,14 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
   >({});
   const [elapsedTick, setElapsedTick] = useState(() => Date.now());
   const [shellOpenFor, setShellOpenFor] = useState<CliAgentId | null>(null);
+  const [loginTerminalCmd, setLoginTerminalCmd] = useState<{
+    agent: CliAgentId;
+    command: string;
+  } | null>(null);
   const [ptyNonce, setPtyNonce] = useState(1);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [agentDropdownOpen, setAgentDropdownOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [modelsByAgent, setModelsByAgent] = useState<
     Partial<Record<CliAgentId, CliModelOption[]>>
@@ -130,6 +131,7 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
   const installLogRef = useRef<HTMLDivElement>(null);
+  const agentDropdownRef = useRef<HTMLDivElement>(null);
   const historyButtonRef = useRef<HTMLButtonElement>(null);
   const historyPopoverRef = useRef<HTMLDivElement>(null);
   const modelButtonRef = useRef<HTMLButtonElement>(null);
@@ -148,11 +150,11 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
     }
   }, []);
 
-  const refreshTools = useCallback(async () => {
+  const refreshTools = useCallback(async (forceRefresh = false) => {
     if (!window.showcode?.checkAgentCliTools) return;
     setToolsLoading(true);
     try {
-      const res = await window.showcode.checkAgentCliTools();
+      const res = await window.showcode.checkAgentCliTools(forceRefresh);
       setTools(res);
       await refreshAuth(cliChatAgent);
     } catch {
@@ -176,13 +178,13 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
   }, []);
 
   useEffect(() => {
-    void refreshTools();
-    void loadModels(cliChatAgent);
-  }, [refreshTools, loadModels, cliChatAgent]);
+    void refreshTools(false);
+  }, [refreshTools, cliChatAgent]);
 
   useEffect(() => {
     setLoginFeedback(null);
     setShellOpenFor(null);
+    setLoginTerminalCmd(null);
     setModelPickerOpen(false);
   }, [cliChatAgent]);
 
@@ -229,7 +231,7 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
       });
 
       if (evt.kind === 'done') {
-        void refreshTools();
+        void refreshTools(true);
       }
     });
   }, [refreshTools]);
@@ -264,6 +266,9 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
       ) {
         setModelPickerOpen(false);
       }
+      if (!agentDropdownRef.current?.contains(target)) {
+        setAgentDropdownOpen(false);
+      }
     };
     document.addEventListener('mousedown', onOutside);
     return () => document.removeEventListener('mousedown', onOutside);
@@ -276,15 +281,9 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
   }, [cliChatMessages]);
 
   const currentToolStatus = tools.find((item) => item.id === cliChatAgent) ?? null;
-  const fallbackInstallCmd =
-    cliChatAgent === 'claude'
-      ? 'npm install -g @anthropic-ai/claude-code'
-      : cliChatAgent === 'codex'
-        ? 'npm install -g @openai/codex'
-        : typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent)
-          ? 'irm https://antigravity.google/cli/install.ps1 | iex'
-          : 'curl -fsSL https://antigravity.google/cli/install.sh | sh';
-  const effectiveInstallCommand = currentToolStatus?.installCommand ?? fallbackInstallCmd;
+  const activeAgentMeta = getCliAgentMeta(cliChatAgent);
+  const effectiveInstallCommand =
+    currentToolStatus?.installCommand ?? activeAgentMeta.installCommand;
   const cleanDocsUrl = currentToolStatus?.docsUrl?.replace(/\.md$/i, '') ?? null;
   const isInstalled = currentToolStatus ? currentToolStatus.installed : true;
   const isBroken = Boolean(currentToolStatus?.installed && currentToolStatus?.broken);
@@ -304,7 +303,7 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
   const sawAuthErrorInChat = Boolean(
     lastMsg &&
       lastMsg.role === 'assistant' &&
-      /please run \/login|not logged in|invalid api key|authentication required|auth login/i.test(
+      /please run \/login|not logged in|invalid api key|api key has expired|expired api key|create a new api key|authentication required|auth login|unauthorized|\b401\b/i.test(
         lastMsg.text
       )
   );
@@ -314,7 +313,9 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
     ((authStatus !== null && authStatus.agent === cliChatAgent && !authStatus.loggedIn) ||
       sawAuthErrorInChat);
   const showingEmbeddedTerminal =
-    activeInstall !== null || shellOpenFor === cliChatAgent;
+    activeInstall !== null ||
+    shellOpenFor === cliChatAgent ||
+    loginTerminalCmd?.agent === cliChatAgent;
 
   const startInAppInstall = (command: string) => {
     setInstallStates((prev) => ({
@@ -352,6 +353,11 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
     setLoginFeedback(null);
     try {
       const res = await window.showcode.loginCliAgent(cliChatAgent);
+      if (res.requiresInteractiveTerminal && res.interactiveCommand) {
+        setPtyNonce((n) => n + 1);
+        setLoginTerminalCmd({ agent: cliChatAgent, command: res.interactiveCommand });
+        return;
+      }
       setAuthStatus({
         agent: cliChatAgent,
         installed: true,
@@ -534,45 +540,96 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
           </div>
         </div>
 
-        {/* Row 2: Uncramped Equal-Width Agent Tabs (Claude / Codex / AGY) */}
-        <div className="grid grid-cols-3 gap-1">
-          {AGENT_OPTIONS.map((opt) => {
-            const active = cliChatAgent === opt.id;
-            const status = tools.find((item) => item.id === opt.id);
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setCliChatAgent(opt.id)}
-                className="flex min-w-0 items-center justify-center gap-1 rounded-md border px-1.5 py-1 text-[10px] font-semibold transition-colors hover:opacity-90"
-                style={{
-                  backgroundColor: active ? 'var(--accent)' : 'var(--bg-app)',
-                  borderColor: active ? 'var(--accent)' : 'var(--border)',
-                  color: active ? '#ffffff' : 'var(--text-secondary)',
-                }}
-              >
-                <AgentLogo agent={opt.logoAgent} className="h-3 w-3 shrink-0" />
-                <span className="truncate">{opt.label}</span>
-                {status && (
-                  <span
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{
-                      backgroundColor: !status.installed
-                        ? 'var(--text-muted)'
-                        : status.broken
-                          ? '#f59e0b'
-                          : 'var(--edit-add)',
+        {/* Row 2: Clean Agent Dropdown Selector */}
+        <div ref={agentDropdownRef} className="relative">
+          <button
+            type="button"
+            onClick={() => setAgentDropdownOpen((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors hover:opacity-95"
+            style={{
+              backgroundColor: 'var(--bg-app)',
+              borderColor: agentDropdownOpen ? 'var(--accent)' : 'var(--border)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AgentLogo agent={activeAgentMeta.logoAgent} className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{activeAgentMeta.fullName}</span>
+              {currentToolStatus && (
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{
+                    backgroundColor: !currentToolStatus.installed
+                      ? 'var(--text-muted)'
+                      : currentToolStatus.broken
+                        ? '#f59e0b'
+                        : 'var(--edit-add)',
+                  }}
+                />
+              )}
+            </div>
+            <ChevronDown
+              className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                agentDropdownOpen ? 'rotate-180' : ''
+              }`}
+              style={{ color: 'var(--text-secondary)' }}
+            />
+          </button>
+
+          {agentDropdownOpen && (
+            <div
+              className="absolute inset-x-0 top-9 z-50 rounded-xl border p-1.5 shadow-2xl space-y-1"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--accent)',
+              }}
+            >
+              {CLI_AGENT_ITEMS.map((opt) => {
+                const active = cliChatAgent === opt.id;
+                const st = tools.find((item) => item.id === opt.id);
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setCliChatAgent(opt.id);
+                      setAgentDropdownOpen(false);
                     }}
-                    title={
-                      status.broken
-                        ? status.brokenReason ?? t('cliChatBrokenTitle')
-                        : status.version ?? undefined
-                    }
-                  />
-                )}
-              </button>
-            );
-          })}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-start text-[11px] font-semibold transition-colors hover:opacity-90"
+                    style={{
+                      backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                      color: active ? 'var(--accent)' : 'var(--text-primary)',
+                    }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <AgentLogo agent={opt.logoAgent} className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{opt.fullName}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {st && (
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{
+                            backgroundColor: !st.installed
+                              ? 'var(--text-muted)'
+                              : st.broken
+                                ? '#f59e0b'
+                                : 'var(--edit-add)',
+                          }}
+                          title={
+                            st.broken
+                              ? st.brokenReason ?? t('cliChatBrokenTitle')
+                              : st.version ?? undefined
+                          }
+                        />
+                      )}
+                      {active && <Check className="h-3 w-3 shrink-0" style={{ color: 'var(--accent)' }} />}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
@@ -645,13 +702,7 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
                       className="flex min-w-0 flex-1 items-center gap-1.5 text-start hover:opacity-90"
                     >
                       <AgentLogo
-                        agent={
-                          conv.agent === 'claude'
-                            ? 'claude-code'
-                            : conv.agent === 'codex'
-                              ? 'codex'
-                              : 'antigravity'
-                        }
+                        agent={cliAgentToLogoKind(conv.agent)}
                         className="h-3.5 w-3.5 shrink-0"
                       />
                       <div className="min-w-0 flex-1">
@@ -684,7 +735,13 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
             )}
           </div>
 
-          {workspaceSessions.length > 0 && (
+          {workspaceSessions.filter(
+            (sess) =>
+              sess.agent !== 'zadloop' &&
+              sess.agent !== 'zcode' &&
+              sess.agent !== 'vscode' &&
+              sess.agent !== 'universal-fs'
+          ).length > 0 && (
             <div className="border-t pt-2" style={{ borderColor: 'var(--border)' }}>
               <div
                 className="px-1 pb-1 text-[10px] font-bold uppercase tracking-wider"
@@ -693,7 +750,16 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
                 {t('cliChatHistoryProjectTitle')}
               </div>
               <div className="space-y-1">
-                {workspaceSessions.slice(0, 15).map((sess) => (
+                {workspaceSessions
+                  .filter(
+                    (sess) =>
+                      sess.agent !== 'zadloop' &&
+                      sess.agent !== 'zcode' &&
+                      sess.agent !== 'vscode' &&
+                      sess.agent !== 'universal-fs'
+                  )
+                  .slice(0, 15)
+                  .map((sess) => (
                   <button
                     key={sess.id}
                     type="button"
@@ -866,7 +932,7 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
                         delete next[cliChatAgent];
                         return next;
                       });
-                      void refreshTools();
+                      void refreshTools(true);
                     }}
                     className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[10px] font-semibold hover:opacity-90"
                     style={{
@@ -932,6 +998,44 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
             )}
           </div>
         </div>
+      ) : loginTerminalCmd?.agent === cliChatAgent ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 border-b px-2.5 py-1.5 text-[11px]"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border)',
+            }}
+          >
+            <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: 'var(--accent)' }}>
+              <LogIn className="h-3.5 w-3.5" />
+              <span>{t('cliChatLoginTerminalTitle')}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setLoginTerminalCmd(null);
+                void refreshTools(true);
+              }}
+              className="shrink-0 rounded border px-2 py-0.5 text-[10px] font-semibold"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {t('cliChatRecheckAuthBtn')}
+            </button>
+          </div>
+          <EmbeddedCliTerminal
+            key={`chat-login-${cliChatAgent}-${ptyNonce}`}
+            sessionId={`chat-login-${cliChatAgent}-${ptyNonce}`}
+            agent={cliChatAgent}
+            cwd={workspacePath}
+            initialCommand={loginTerminalCmd.command}
+            onRestart={() => setPtyNonce((n) => n + 1)}
+          />
+        </div>
       ) : shellOpenFor === cliChatAgent ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <div
@@ -949,7 +1053,7 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
               type="button"
               onClick={() => {
                 setShellOpenFor(null);
-                void refreshTools();
+                void refreshTools(true);
               }}
               className="shrink-0 rounded border px-2 py-0.5 text-[10px] font-semibold"
               style={{
@@ -1029,7 +1133,7 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
                 <button
                   type="button"
                   disabled={toolsLoading}
-                  onClick={() => void refreshTools()}
+                  onClick={() => void refreshTools(true)}
                   className="flex items-center justify-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold hover:opacity-90"
                   style={{
                     backgroundColor: 'var(--bg-app)',
@@ -1135,7 +1239,7 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
                 <button
                   type="button"
                   disabled={toolsLoading}
-                  onClick={() => void refreshTools()}
+                  onClick={() => void refreshTools(true)}
                   className="flex items-center justify-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold hover:opacity-90"
                   style={{
                     backgroundColor: 'var(--bg-app)',
@@ -1384,6 +1488,20 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
                 )}
               </button>
 
+              {modelsLoading && availableModels.length === 0 && (
+                <div
+                  className="flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-[10px]"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <Loader2 className="h-3 w-3 animate-spin" style={{ color: 'var(--accent)' }} />
+                  <span>{t('cliChatModelsLoading')}</span>
+                </div>
+              )}
+
               {availableModels.map((m) => {
                 const active = selectedModelId === m.id;
                 return (
@@ -1477,7 +1595,7 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
                 </span>
               </>
             ) : (
-              <span className="truncate font-semibold">{t('cliChatPickFolderPrompt')}</span>
+              <span className="truncate font-semibold">{t('cliChatScratchFolderNotice')}</span>
             )}
           </span>
         </button>
@@ -1487,7 +1605,13 @@ export function CliChatPanel({ layout, side = 'right', sizePx }: CliChatPanelPro
           <button
             ref={modelButtonRef}
             type="button"
-            onClick={() => setModelPickerOpen((p) => !p)}
+            onClick={() => {
+              const nextOpen = !modelPickerOpen;
+              setModelPickerOpen(nextOpen);
+              if (nextOpen && !modelsByAgent[cliChatAgent] && !modelsLoading) {
+                void loadModels(cliChatAgent);
+              }
+            }}
             className="flex min-w-0 max-w-[58%] items-center gap-1 rounded-md border px-1.5 py-0.5 font-semibold transition-colors hover:opacity-90"
             style={{
               backgroundColor: selectedModelId ? 'var(--accent)' : 'var(--bg-app)',

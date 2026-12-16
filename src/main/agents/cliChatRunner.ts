@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 import type {
   CliAgentId,
   CliAuthStatus,
@@ -9,7 +10,8 @@ import type {
   CliLoginResult,
   CliModelOption,
 } from '../../shared/types/ipc.ts';
-import { checkCliTools } from './conptyManager.ts';
+import { checkCliTools, resolveSafeCliScratchDir } from './conptyManager.ts';
+import { isUnsafeWorkspaceRoot } from './fileSnapshotCache.ts';
 
 export interface ParsedCliStreamItems {
   sessionId?: string;
@@ -39,7 +41,7 @@ export function parseAgyModelsOutput(raw: string): CliModelOption[] {
         seen.add(id);
         out.push({ id, label });
       }
-    } else if (/^[a-z0-9._-]+$/i.test(trimmed) && !seen.has(trimmed)) {
+    } else if (/^[a-z0-9][a-z0-9._:/-]*$/i.test(trimmed) && !seen.has(trimmed)) {
       seen.add(trimmed);
       out.push({ id: trimmed, label: trimmed });
     }
@@ -65,6 +67,8 @@ export function parseClaudeStreamJsonLine(rawLine: string): ParsedCliStreamItems
 
   if (typeof obj.session_id === 'string' && obj.session_id) {
     out.sessionId = obj.session_id;
+  } else if (typeof obj.sessionID === 'string' && obj.sessionID) {
+    out.sessionId = obj.sessionID;
   } else if (typeof obj.conversation_id === 'string' && obj.conversation_id) {
     out.sessionId = obj.conversation_id;
   } else if (typeof obj.thread_id === 'string' && obj.thread_id) {
@@ -115,6 +119,24 @@ export function parseClaudeStreamJsonLine(rawLine: string): ParsedCliStreamItems
       out.resultText = obj.result;
       out.isErrorResult = Boolean(obj.is_error);
     }
+  } else if (type === 'error' || type === 'turn.failed') {
+    const errObj =
+      obj.error && typeof obj.error === 'object'
+        ? (obj.error as Record<string, unknown>)
+        : null;
+    const errData =
+      errObj?.data && typeof errObj.data === 'object'
+        ? (errObj.data as Record<string, unknown>)
+        : null;
+    const errMsg =
+      (typeof errData?.message === 'string' && errData.message.trim()) ||
+      (typeof errObj?.message === 'string' && errObj.message.trim()) ||
+      (typeof obj.error === 'string' && obj.error.trim()) ||
+      (typeof obj.message === 'string' && obj.message.trim()) ||
+      (typeof errObj?.name === 'string' && errObj.name.trim()) ||
+      'CLI agent returned an error.';
+    out.resultText = errMsg;
+    out.isErrorResult = true;
   } else if (type === 'item.completed' && obj.item && typeof obj.item === 'object') {
     // Codex --json format support
     const item = obj.item as Record<string, unknown>;
@@ -124,6 +146,54 @@ export function parseClaudeStreamJsonLine(rawLine: string): ParsedCliStreamItems
       } else {
         out.events.push({ kind: 'text', text: item.text });
       }
+    }
+  } else if (
+    (type === 'text' || type === 'reasoning' || type === 'tool_use') &&
+    obj.part &&
+    typeof obj.part === 'object'
+  ) {
+    // OpenCode `run --format json` format support
+    const part = obj.part as Record<string, unknown>;
+    if (type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+      out.events.push({ kind: 'text', text: part.text });
+    } else if (type === 'reasoning' && typeof part.text === 'string' && part.text.trim()) {
+      out.events.push({ kind: 'thinking', text: part.text });
+    } else if (type === 'tool_use' && typeof part.tool === 'string') {
+      const state = (part.state as Record<string, unknown>) ?? {};
+      const input = (state.input as Record<string, unknown>) ?? {};
+      const target =
+        (typeof input.file_path === 'string' && input.file_path) ||
+        (typeof input.path === 'string' && input.path) ||
+        (typeof input.command === 'string' && input.command.slice(0, 60)) ||
+        '';
+      const shortTarget = target ? target.split(/[/\\]/).pop() ?? target : '';
+      out.events.push({
+        kind: 'tool',
+        text: shortTarget ? `${part.tool}: ${shortTarget}` : part.tool,
+      });
+    }
+  } else if (typeof obj.delta === 'string' && obj.delta) {
+    // Generic stream-json delta event (e.g. Hermes)
+    out.events.push({ kind: 'text', text: obj.delta });
+  } else if (typeof obj.content === 'string' && obj.content.trim() && type !== 'user') {
+    out.events.push({ kind: 'text', text: obj.content });
+  }
+
+  if (!out.isErrorResult && obj.error !== undefined && obj.error !== null) {
+    const errObj =
+      typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : null;
+    const errData =
+      errObj?.data && typeof errObj.data === 'object'
+        ? (errObj.data as Record<string, unknown>)
+        : null;
+    const errMsg =
+      (typeof errData?.message === 'string' && errData.message.trim()) ||
+      (typeof errObj?.message === 'string' && errObj.message.trim()) ||
+      (typeof obj.error === 'string' && obj.error.trim()) ||
+      '';
+    if (errMsg) {
+      out.resultText = errMsg;
+      out.isErrorResult = true;
     }
   }
 
@@ -228,6 +298,12 @@ export function buildCliChatInvocation(
     process.platform === 'win32' && /\.(cmd|bat|ps1)$/i.test(bin);
 
   if (req.agent === 'codex') {
+    const resumeModeArgs =
+      req.mode === 'plan'
+        ? ['-c', 'sandbox_mode="read-only"']
+        : req.mode === 'auto'
+          ? ['-c', 'approval_policy="never"']
+          : [];
     if (req.sessionId) {
       return {
         args: [
@@ -235,6 +311,7 @@ export function buildCliChatInvocation(
           'resume',
           '--json',
           '--skip-git-repo-check',
+          ...resumeModeArgs,
           ...(req.model ? ['--model', req.model] : []),
           req.sessionId,
           '-',
@@ -300,7 +377,63 @@ export function buildCliChatInvocation(
     };
   }
 
+  if (req.agent === 'opencode') {
+    return {
+      args: [
+        'run',
+        '--format',
+        'json',
+        '--thinking',
+        ...(req.model ? ['--model', req.model] : []),
+        ...(req.sessionId ? ['--session', req.sessionId] : []),
+        ...(req.mode === 'auto' ? ['--auto'] : []),
+        ...(req.cwd ? ['--dir', req.cwd] : []),
+      ],
+      useShell,
+      stdinPrompt: req.prompt,
+    };
+  }
+
+  if (req.agent === 'hermes') {
+    return {
+      args: [
+        'chat',
+        '--query-file',
+        '-',
+        '--oneshot',
+        '--format',
+        'stream-json',
+        ...(req.model ? ['-m', req.model] : []),
+        ...(req.sessionId ? ['--resume', req.sessionId] : []),
+        ...(req.cwd ? ['--in', req.cwd] : []),
+        ...(req.mode === 'auto' ? ['--yolo'] : []),
+      ],
+      useShell,
+      stdinPrompt: req.prompt,
+    };
+  }
+
   // Antigravity CLI (`agy`)
+  const agyModeArgs =
+    req.mode === 'plan'
+      ? ['--mode', 'plan']
+      : req.mode === 'auto'
+        ? ['--mode', 'accept-edits']
+        : [];
+  if (useShell) {
+    return {
+      args: [
+        '-p',
+        '--output-format',
+        'stream-json',
+        ...(req.sessionId ? ['--conversation', req.sessionId] : []),
+        ...(req.model ? ['--model', req.model] : []),
+        ...agyModeArgs,
+      ],
+      useShell,
+      stdinPrompt: req.prompt,
+    };
+  }
   return {
     args: [
       '-p',
@@ -309,11 +442,7 @@ export function buildCliChatInvocation(
       'stream-json',
       ...(req.sessionId ? ['--conversation', req.sessionId] : []),
       ...(req.model ? ['--model', req.model] : []),
-      ...(req.mode === 'plan'
-        ? ['--mode', 'plan']
-        : req.mode === 'auto'
-          ? ['--mode', 'accept-edits']
-          : []),
+      ...agyModeArgs,
     ],
     useShell,
     stdinPrompt: null,
@@ -359,8 +488,11 @@ class CliChatRunner {
     }
 
     const bin = tool.resolvedPath ?? tool.command;
-    const cwd = req.cwd && existsSync(req.cwd) ? req.cwd : homedir();
-    const inv = buildCliChatInvocation(req, bin);
+    const cwd =
+      req.cwd && existsSync(req.cwd) && !isUnsafeWorkspaceRoot(req.cwd)
+        ? req.cwd
+        : resolveSafeCliScratchDir();
+    const inv = buildCliChatInvocation({ ...req, cwd }, bin);
 
     let proc: ChildProcess;
     try {
@@ -394,6 +526,7 @@ class CliChatRunner {
 
     let lineBuffer = '';
     let streamedAssistantText = false;
+    let emittedError = false;
     let errText = '';
 
     const handleLine = (line: string) => {
@@ -419,14 +552,24 @@ class CliChatRunner {
             text: item.text,
           });
         }
-        if (parsed.resultText && !streamedAssistantText) {
-          streamedAssistantText = true;
-          this.emit({
-            requestId: req.requestId,
-            agent: req.agent,
-            kind: parsed.isErrorResult ? 'error' : 'text',
-            text: parsed.resultText,
-          });
+        if (parsed.resultText) {
+          if (parsed.isErrorResult) {
+            emittedError = true;
+            this.emit({
+              requestId: req.requestId,
+              agent: req.agent,
+              kind: 'error',
+              text: parsed.resultText,
+            });
+          } else if (!streamedAssistantText) {
+            streamedAssistantText = true;
+            this.emit({
+              requestId: req.requestId,
+              agent: req.agent,
+              kind: 'text',
+              text: parsed.resultText,
+            });
+          }
         }
         return;
       }
@@ -464,7 +607,7 @@ class CliChatRunner {
         handleLine(lineBuffer);
         lineBuffer = '';
       }
-      if ((code ?? 0) !== 0 && errText.trim() && !streamedAssistantText) {
+      if ((code ?? 0) !== 0 && errText.trim() && !streamedAssistantText && !emittedError) {
         this.emit({
           requestId: req.requestId,
           agent: req.agent,
@@ -563,6 +706,49 @@ class CliChatRunner {
       };
     }
 
+    if (agent === 'opencode') {
+      const home = homedir();
+      const xdg = process.env.XDG_DATA_HOME || join(home, '.local', 'share');
+      const authCandidates = [
+        join(xdg, 'opencode', 'auth.json'),
+        join(process.env.APPDATA || '', 'opencode', 'auth.json'),
+      ];
+      const hasAuthFile = authCandidates.some((p) => {
+        if (!p || !existsSync(p)) return false;
+        try {
+          const parsed = JSON.parse(readFileSync(p, 'utf8'));
+          return parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0;
+        } catch {
+          return false;
+        }
+      });
+      return {
+        agent,
+        installed: true,
+        loggedIn: hasAuthFile,
+        message: hasAuthFile
+          ? 'Authenticated (OpenCode auth.json)'
+          : 'No OpenCode credentials found. Sign in with `opencode auth login`.',
+      };
+    }
+
+    if (agent === 'hermes') {
+      const home = homedir();
+      const local = process.env.LOCALAPPDATA || '';
+      const hasCreds = [
+        local ? join(local, 'hermes', 'auth.json') : '',
+        local ? join(local, 'hermes', '.env') : '',
+        join(home, '.hermes', 'auth.json'),
+        join(home, '.hermes', '.env'),
+      ].some((p) => p && existsSync(p));
+      return {
+        agent,
+        installed: true,
+        loggedIn: hasCreds,
+        message: hasCreds ? 'Hermes credentials detected.' : 'Run `hermes auth` to configure a provider.',
+      };
+    }
+
     const res = await runQuickCommand(bin, ['login', '--status'], 6000);
     const combined = `${res.stdout}\n${res.stderr}`.trim();
     const unauth = /not logged in|logged out|unauthenticated|please login|sign in/i.test(
@@ -589,6 +775,25 @@ class CliChatRunner {
     }
 
     const bin = tool.resolvedPath ?? tool.command;
+    if (agent === 'opencode' || agent === 'hermes') {
+      const safeBin = bin.replace(/'/g, "''");
+      const interactiveCommand =
+        agent === 'opencode'
+          ? `& '${safeBin}' auth login`
+          : `& '${safeBin}' auth`;
+      return {
+        ok: false,
+        agent,
+        loggedIn: false,
+        requiresInteractiveTerminal: true,
+        interactiveCommand,
+        message:
+          agent === 'opencode'
+            ? 'Complete OpenCode provider login in the embedded terminal.'
+            : 'Complete Hermes provider setup in the embedded terminal.',
+      };
+    }
+
     const args = agent === 'claude' ? ['auth', 'login'] : ['login'];
     const res = await runQuickCommand(bin, args, 120_000);
     const combined = `${res.stdout}\n${res.stderr}`.trim();
@@ -613,7 +818,7 @@ class CliChatRunner {
       return [
         { id: 'sonnet', label: 'Claude Sonnet (Latest Alias)' },
         { id: 'opus', label: 'Claude Opus (Latest Alias)' },
-        { id: 'fable', label: 'Claude Fable (Latest Alias)' },
+        { id: 'haiku', label: 'Claude Haiku (Latest Alias)' },
       ];
     }
     if (agent === 'codex') {
@@ -622,6 +827,50 @@ class CliChatRunner {
         { id: 'o3', label: 'OpenAI o3' },
         { id: 'o4-mini', label: 'OpenAI o4-mini' },
       ];
+    }
+
+    if (agent === 'opencode') {
+      const tools = await checkCliTools();
+      const tool = tools.find((t) => t.id === 'opencode');
+      if (!tool || !tool.installed || tool.broken) {
+        return [];
+      }
+      const bin = tool.resolvedPath ?? tool.command;
+      const res = await runQuickCommand(bin, ['models'], 10_000);
+      return parseAgyModelsOutput(res.stdout);
+    }
+
+    if (agent === 'hermes') {
+      const home = homedir();
+      const local = process.env.LOCALAPPDATA || '';
+      const cachePath = [
+        local ? join(local, 'hermes', 'provider_models_cache.json') : '',
+        join(home, '.hermes', 'provider_models_cache.json'),
+      ].find((p) => p && existsSync(p));
+      if (cachePath) {
+        try {
+          const parsed = JSON.parse(readFileSync(cachePath, 'utf8')) as Record<
+            string,
+            { models?: string[] }
+          >;
+          const models: CliModelOption[] = [];
+          const seen = new Set<string>();
+          for (const [provider, info] of Object.entries(parsed)) {
+            if (!Array.isArray(info?.models)) continue;
+            for (const m of info.models.slice(0, 12)) {
+              if (!m || seen.has(m)) continue;
+              seen.add(m);
+              models.push({ id: m, label: `${m} (${provider})` });
+              if (models.length >= 45) break;
+            }
+            if (models.length >= 45) break;
+          }
+          if (models.length > 0) return models;
+        } catch {
+          // Fallback below
+        }
+      }
+      return [];
     }
 
     const tools = await checkCliTools();
