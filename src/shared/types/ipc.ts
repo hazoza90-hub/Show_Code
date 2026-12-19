@@ -1,5 +1,5 @@
 import type { AgentKind, SessionAgentKind, ShowCodeEvent } from './events';
-import type { AppSettings, CodeGuardRuleId } from './settings';
+import type { AppSettings, CodeGuardIgnoredEntry, CodeGuardRuleId } from './settings';
 
 export type AdapterState = 'listening' | 'connected' | 'off';
 
@@ -138,6 +138,65 @@ export interface GitFileNumstat {
 export type CodeGuardCategory = 'security' | 'reliability' | 'architecture' | 'hygiene';
 export type CodeGuardSeverity = 'error' | 'warning' | 'info';
 
+export type DeepCheckToolId =
+  | 'typescript'
+  | 'eslint'
+  | 'dart'
+  | 'python-ruff'
+  | 'python-syntax'
+  | 'python-mypy'
+  | 'go'
+  | 'rust'
+  | 'dotnet'
+  | 'php'
+  | 'ruby'
+  | 'shellcheck';
+
+export interface DeepCheckToolStatus {
+  id: DeepCheckToolId;
+  name: string;
+  language: string;
+  applicable: boolean;
+  reason: string;
+  installed: boolean;
+  resolvedPath: string | null;
+  version: string | null;
+  checkCommandLabel: string;
+  installCommand: string | null;
+  docsUrl: string;
+  canAutoInstall: boolean;
+}
+
+export interface DeepCheckToolRunResult {
+  toolId: DeepCheckToolId;
+  toolName: string;
+  status: 'passed' | 'issues' | 'missing' | 'error' | 'skipped';
+  durationMs: number;
+  exitCode: number | null;
+  issueCount: number;
+  summary: string;
+  issues: CodeGuardIssue[];
+}
+
+export interface DeepCheckReport {
+  workspacePath: string;
+  tools: DeepCheckToolStatus[];
+  results: DeepCheckToolRunResult[];
+  issues: CodeGuardIssue[];
+  generatedAt: number;
+}
+
+export interface DeepCheckInstallStreamEvent {
+  toolId: DeepCheckToolId;
+  kind: 'status' | 'stdout' | 'stderr' | 'done';
+  text?: string;
+  exitCode?: number;
+  verified?: boolean;
+  version?: string | null;
+  resolvedPath?: string | null;
+  cancelled?: boolean;
+}
+
 export interface CodeGuardIssue {
   id: string;
   ruleId: CodeGuardRuleId;
@@ -153,6 +212,10 @@ export interface CodeGuardIssue {
   snippet?: string;
   metricValue?: number;
   metricLimit?: number;
+  source?: 'static' | 'deep';
+  toolId?: DeepCheckToolId;
+  toolName?: string;
+  diagnosticCode?: string;
 }
 
 export interface CodeGuardReport {
@@ -163,6 +226,8 @@ export interface CodeGuardReport {
   excludedMetaFiles: number;
   hasProjectRulesFile: boolean;
   projectRulesPath: string;
+  ignoredIssues?: CodeGuardIgnoredEntry[];
+  ignoredCount?: number;
   counts: {
     error: number;
     warning: number;
@@ -194,6 +259,11 @@ export interface ProjectAnalysis {
   nodes: ProjectFileNode[];
   edges: Array<{ from: string; to: string }>;
   generatedAt: number;
+}
+
+export interface WorkspaceScanBundle {
+  analysis: ProjectAnalysis | null;
+  codeGuardReport: CodeGuardReport | null;
 }
 
 export type XraySymbolKind =
@@ -411,10 +481,18 @@ export const IPC_CHANNELS = {
   WORKSPACE_SELECT: 'workspace:select',
   WORKSPACE_GET_GIT_STATS: 'workspace:getGitStats',
   WORKSPACE_ANALYZE: 'workspace:analyze',
+  WORKSPACE_SCAN_BUNDLE: 'workspace:scanBundle',
   WORKSPACE_INSPECT_XRAY: 'workspace:inspectXray',
   CODE_GUARD_AUDIT_WORKSPACE: 'codeGuard:auditWorkspace',
   CODE_GUARD_AUDIT_FILE: 'codeGuard:auditFile',
   CODE_GUARD_INIT_PROJECT_RULES: 'codeGuard:initProjectRules',
+  CODE_GUARD_IGNORE_ISSUE: 'codeGuard:ignoreIssue',
+  CODE_GUARD_UNIGNORE_ISSUE: 'codeGuard:unignoreIssue',
+  CODE_GUARD_DETECT_DEEP_TOOLS: 'codeGuard:detectDeepTools',
+  CODE_GUARD_RUN_DEEP_CHECK: 'codeGuard:runDeepCheck',
+  CODE_GUARD_INSTALL_DEEP_TOOL: 'codeGuard:installDeepTool',
+  CODE_GUARD_CANCEL_DEEP_INSTALL: 'codeGuard:cancelDeepInstall',
+  CODE_GUARD_DEEP_INSTALL_EVENT: 'codeGuard:deepInstallEvent',
   FILE_REVEAL: 'file:reveal',
   FILE_READ_FOR_VIEW: 'file:readForView',
   SESSIONS_LIST: 'sessions:list',
@@ -446,6 +524,7 @@ export const IPC_CHANNELS = {
   LOCAL_SESSION_START_NEW: 'localSession:startNew',
   DEMO_TRIGGER: 'demo:trigger',
   EVENT_STREAM: 'event:stream',
+  EVENT_STREAM_BATCH: 'event:streamBatch',
   AGENT_CLI_CHECK: 'agent:cliCheck',
   AGENT_PTY_START: 'agent:ptyStart',
   AGENT_PTY_WRITE: 'agent:ptyWrite',
@@ -461,7 +540,14 @@ export const IPC_CHANNELS = {
   DOCK_SET_VISIBLE: 'dock:setVisible',
   DOCK_DETACH: 'dock:detach',
   SHELL_OPEN_EXTERNAL: 'shell:openExternal',
+  BACKGROUND_OPEN_PROJECT: 'background:openProject',
+  BACKGROUND_TEST_NOTIFICATION: 'background:testNotification',
 } as const;
+
+export interface BackgroundOpenProjectPayload {
+  workspacePath: string;
+  agent?: AgentKind;
+}
 
 export interface ShowCodeAPI {
   minimizeWindow: () => Promise<void>;
@@ -477,6 +563,7 @@ export interface ShowCodeAPI {
     workspacePath: string
   ) => Promise<Record<string, GitFileNumstat> | null>;
   analyzeWorkspace: (workspacePath: string) => Promise<ProjectAnalysis | null>;
+  scanWorkspaceBundle: (workspacePath: string) => Promise<WorkspaceScanBundle | null>;
   inspectFileXray: (
     workspacePath: string | null,
     filePath: string,
@@ -491,6 +578,26 @@ export interface ShowCodeAPI {
   initProjectRulesFile: (
     workspacePath: string
   ) => Promise<{ ok: boolean; filePath: string; created: boolean; message: string }>;
+  ignoreCodeGuardIssue: (
+    workspacePath: string,
+    ruleId: CodeGuardRuleId,
+    relativePath: string
+  ) => Promise<{ ok: boolean; filePath: string; message: string }>;
+  unignoreCodeGuardIssue: (
+    workspacePath: string,
+    ruleId: CodeGuardRuleId,
+    relativePath: string
+  ) => Promise<{ ok: boolean; filePath: string; message: string }>;
+  detectDeepCheckTools: (workspacePath: string) => Promise<DeepCheckToolStatus[]>;
+  runDeepCodeGuard: (
+    workspacePath: string,
+    toolIds?: DeepCheckToolId[]
+  ) => Promise<DeepCheckReport | null>;
+  installDeepCheckTool: (workspacePath: string, toolId: DeepCheckToolId) => Promise<void>;
+  cancelDeepCheckInstall: (toolId: DeepCheckToolId) => Promise<void>;
+  onDeepCheckInstallEvent: (
+    callback: (event: DeepCheckInstallStreamEvent) => void
+  ) => () => void;
   revealInExplorer: (filePath: string) => Promise<void>;
   readFileForView: (filePath: string) => Promise<FileReadPayload | null>;
   listSessions: () => Promise<DiscoveredSession[]>;
@@ -535,6 +642,7 @@ export interface ShowCodeAPI {
   ) => Promise<{ ok: boolean; sessionId: string | null }>;
   triggerDemo: () => Promise<void>;
   onEvent: (callback: (event: ShowCodeEvent) => void) => () => void;
+  onEventBatch: (callback: (events: ShowCodeEvent[]) => void) => () => void;
   checkAgentCliTools: (forceRefresh?: boolean) => Promise<CliToolStatus[]>;
   startAgentPty: (req: PtyStartRequest) => Promise<void>;
   writeAgentPty: (sessionId: string, data: string) => void;
@@ -550,4 +658,8 @@ export interface ShowCodeAPI {
   dockSetVisible: (visible: boolean) => Promise<DockSplitState>;
   dockDetach: () => Promise<DockSplitState>;
   openExternalUrl: (url: string) => Promise<void>;
+  onBackgroundOpenProject: (
+    callback: (payload: BackgroundOpenProjectPayload) => void
+  ) => () => void;
+  testBackgroundNotification: () => Promise<{ ok: boolean; message: string }>;
 }

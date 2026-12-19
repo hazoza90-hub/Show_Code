@@ -109,4 +109,25 @@ describe('Phase 4.5: Terminal Grid activePaneFocus ordering', () => {
     // Max 3 code slots (4 - 1 shell tile): oldest inactive 'a.ts' evicted, active 'b.ts' moved to index 0
     assert.deepEqual(bringToTopCapped, ['b.ts', 'd.ts', 'c.ts']);
   });
+
+  it('keeps busy animating panes above newer finished panes in bring-to-top', () => {
+    const order = ['editing.ts', 'quick-read.ts', 'idle.ts'];
+    const candidates = [
+      { id: 'editing.ts', lastActivityAt: 100, hasPendingJobs: true },
+      { id: 'quick-read.ts', lastActivityAt: 900, hasPendingJobs: false },
+      { id: 'idle.ts', lastActivityAt: 200, hasPendingJobs: false },
+    ];
+    const sorted = computeGridPanes(
+      order,
+      candidates,
+      {
+        overflowMode: 'scrollable',
+        maxPanes: 4,
+        includeTerminalPane: true,
+        activePaneFocus: 'bring-to-top',
+      },
+      'quick-read.ts'
+    );
+    assert.deepEqual(sorted, ['editing.ts', 'quick-read.ts', 'idle.ts']);
+  });
 });

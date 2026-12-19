@@ -7,6 +7,7 @@ import type {
   ShowCodeEvent,
 } from '../../../shared/types/events';
 import type { AppSettings, ThemeId } from '../../../shared/types/settings';
+import type { SettingsSearchTab } from '../lib/settingsSearch';
 import type {
   AdapterRuntimeStatus,
   CliAgentId,
@@ -14,6 +15,9 @@ import type {
   CliExecutionMode,
   CodeGuardIssue,
   CodeGuardReport,
+  DeepCheckInstallStreamEvent,
+  DeepCheckReport,
+  DeepCheckToolId,
   DiscoveredSession,
   DockSplitState,
   GitFileNumstat,
@@ -23,7 +27,7 @@ import type {
 } from '../../../shared/types/ipc';
 import { computeNetLineDiff } from '../../../shared/lib/diffEngine';
 import { normalizePathForMatch } from '../lib/fileLabels';
-import { applyThemeToDocument, THEMES } from '../styles/themes';
+import { applyThemeToDocument, type CinemaThemeOverride, THEMES } from '../styles/themes';
 import { playFileOpen, playTaskComplete } from '../lib/soundEngine';
 import {
   computeFocusRange,
@@ -330,8 +334,19 @@ function nextJobId(prefix: string): string {
 
 let liveSpotlightSeq = 0;
 
-const liveGuardAuditTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const liveGuardAuditQueue = new Map<string, { filePath: string; content: string }>();
+let liveGuardDrainTimer: ReturnType<typeof setTimeout> | null = null;
 const lastGuardAlertIdByFile = new Map<string, string>();
+let codeGuardScanSeq = 0;
+let deepCheckScanSeq = 0;
+let liveReplayTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelLiveReplay(): void {
+  if (liveReplayTimer !== null) {
+    clearTimeout(liveReplayTimer);
+    liveReplayTimer = null;
+  }
+}
 
 function extractFileName(filePath: string): string {
   const parts = filePath.split(/[/\\]/);
@@ -384,20 +399,21 @@ function guessLanguage(filePath: string): string {
   return map[ext] ?? 'plaintext';
 }
 
-function updateTreeNodeStatus(
+function applyTreeStatusUpdates(
   nodes: FileTreeNode[],
-  targetPath: string,
-  status: FileTreeNode['status']
+  updates: Map<string, FileTreeNode['status']>
 ): FileTreeNode[] {
+  if (updates.size === 0) return nodes;
   let changed = false;
   const next = nodes.map((node) => {
-    if (node.path === targetPath) {
-      if (node.status === status) return node;
+    const nextStatus = updates.get(node.path);
+    if (nextStatus !== undefined) {
+      if (node.status === nextStatus) return node;
       changed = true;
-      return { ...node, status };
+      return { ...node, status: nextStatus };
     }
     if (node.children && node.children.length > 0) {
-      const nextChildren = updateTreeNodeStatus(node.children, targetPath, status);
+      const nextChildren = applyTreeStatusUpdates(node.children, updates);
       if (nextChildren !== node.children) {
         changed = true;
         return { ...node, children: nextChildren };
@@ -406,6 +422,13 @@ function updateTreeNodeStatus(
     return node;
   });
   return changed ? next : nodes;
+}
+
+function resolveCinemaThemeOverride(settings: AppSettings): CinemaThemeOverride {
+  const hm = settings.hackerMode;
+  if (!hm?.enabled || hm.layoutMode !== 'cinema-stream') return 'none';
+  if ((hm.cinemaSyncTheme ?? true) === false) return 'none';
+  return (hm.cinemaViewStyle ?? 'world-grid') === 'world-grid' ? 'red' : 'green';
 }
 
 function mergeAppSettings(prev: AppSettings, patch: Partial<AppSettings>): AppSettings {
@@ -522,6 +545,7 @@ interface AppStoreState {
   settings: AppSettings;
   settingsLoaded: boolean;
   settingsOpen: boolean;
+  settingsInitialTab: SettingsSearchTab | null;
   cliDockOpen: boolean;
   activeCliAgent: CliAgentId | null;
   guiSplitState: DockSplitState;
@@ -545,6 +569,7 @@ interface AppStoreState {
   diffCounterScope: DiffCounterScope;
   explorerCollapsed: boolean;
   activityCollapsed: boolean;
+  hackerDeckOpen: boolean;
   workspaceSnapshots: Record<string, SessionSnapshot>;
   projectSwitchNotice: ProjectSwitchNotice | null;
   incomingActivityPrompt: IncomingActivityPrompt | null;
@@ -557,11 +582,22 @@ interface AppStoreState {
   projectGraphMode: 'visual' | 'tree';
   projectGraphFocusFile: string | null;
   codeGuardOpen: boolean;
+  reasoningFlowOpen: boolean;
+  reasoningFlowFocusTick: number;
+  cinemaDemoTourActive: boolean;
   codeGuardFocusFile: string | null;
   codeGuardReport: CodeGuardReport | null;
   codeGuardLoading: boolean;
   codeGuardFileIssues: Record<string, CodeGuardIssue[]>;
   codeGuardLiveAlert: CodeGuardLiveAlert | null;
+  deepCheckReport: DeepCheckReport | null;
+  deepCheckRunning: boolean;
+  deepCheckInstalling: Record<string, boolean>;
+  deepCheckInstallLogs: Record<string, string[]>;
+  deepCheckInstallOutcome: Record<
+    string,
+    { verified: boolean; version?: string | null; exitCode?: number; cancelled?: boolean }
+  >;
   diffViewOpen: boolean;
   diffLayout: DiffLayoutMode;
   diffScope: DiffScopeMode;
@@ -594,7 +630,7 @@ interface AppStoreState {
   hydrateSettings: (settings: AppSettings) => void;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   toggleHackerMode: () => Promise<void>;
-  setSettingsOpen: (open: boolean) => void;
+  setSettingsOpen: (open: boolean, initialTab?: SettingsSearchTab | null) => void;
   setCliDockOpen: (open: boolean) => void;
   openCliAgent: (agent: CliAgentId) => void;
   closeCliPanel: () => void;
@@ -610,6 +646,7 @@ interface AppStoreState {
     replayAnimated?: boolean,
     turnIndex?: number
   ) => Promise<void>;
+  openProjectFromBackground: (workspacePath: string, agent?: AgentKind) => Promise<void>;
   setCliChatOpen: (open: boolean) => void;
   setCliChatAgent: (agent: CliAgentId) => void;
   setCliChatModel: (agent: CliAgentId, model: string | null) => void;
@@ -627,6 +664,7 @@ interface AppStoreState {
   consumeTabJob: (tabId: string, jobId: string, settledContent?: string) => void;
   clearTabLiveSpotlight: (tabId: string, tick?: number) => void;
   resetSession: () => void;
+  replayCurrentSession: () => void;
   setTerminalOpen: (open: boolean) => void;
   setManualPausedFollow: (paused: boolean) => void;
   setDiffViewOpen: (open: boolean) => void;
@@ -635,6 +673,8 @@ interface AppStoreState {
   setDiffCounterScope: (scope: DiffCounterScope) => void;
   setExplorerCollapsed: (collapsed: boolean) => void;
   setActivityCollapsed: (collapsed: boolean) => void;
+  setHackerDeckOpen: (open: boolean) => void;
+  toggleHackerDeckOpen: () => void;
   dismissProjectSwitchNotice: () => void;
   dismissIncomingActivityPrompt: () => void;
   acceptIncomingActivityPrompt: () => Promise<void>;
@@ -643,13 +683,23 @@ interface AppStoreState {
   dismissMultiSessionPrompt: () => void;
   setGitDiffStats: (statsMap: Record<string, GitFileNumstat>) => void;
   refreshProjectAnalysis: () => Promise<void>;
+  refreshWorkspaceBundle: () => Promise<void>;
   openProjectGraph: (focusFilePath?: string | null, mode?: 'visual' | 'tree') => void;
   closeProjectGraph: () => void;
   setProjectGraphMode: (mode: 'visual' | 'tree') => void;
   setProjectGraphFocusFile: (filePath: string | null) => void;
   openCodeGuard: (focusFilePath?: string | null) => void;
   closeCodeGuard: () => void;
+  openReasoningFlow: () => void;
+  closeReasoningFlow: () => void;
+  toggleReasoningFlow: () => void;
+  startCinemaDemoTour: () => void;
+  stopCinemaDemoTour: () => void;
   refreshCodeGuardReport: () => Promise<void>;
+  runDeepCodeGuard: (toolIds?: DeepCheckToolId[]) => Promise<void>;
+  installDeepCodeGuardTool: (toolId: DeepCheckToolId) => Promise<void>;
+  cancelDeepCodeGuardInstall: (toolId: DeepCheckToolId) => Promise<void>;
+  handleDeepCheckInstallEvent: (evt: DeepCheckInstallStreamEvent) => void;
   auditLiveFile: (filePath: string, content: string) => Promise<void>;
   dismissCodeGuardLiveAlert: () => void;
   openFileFromDisk: (filePath: string) => Promise<void>;
@@ -672,6 +722,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   settingsLoaded: false,
   settingsOpen: false,
+  settingsInitialTab: null,
   cliDockOpen: false,
   activeCliAgent: null,
   guiSplitState: {
@@ -709,6 +760,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   diffCounterScope: 'last-turn',
   explorerCollapsed: false,
   activityCollapsed: false,
+  hackerDeckOpen: false,
   workspaceSnapshots: {},
   projectSwitchNotice: null,
   incomingActivityPrompt: null,
@@ -721,11 +773,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   projectGraphMode: 'visual',
   projectGraphFocusFile: null,
   codeGuardOpen: false,
+  reasoningFlowOpen: false,
+  reasoningFlowFocusTick: 0,
+  cinemaDemoTourActive: false,
   codeGuardFocusFile: null,
   codeGuardReport: null,
   codeGuardLoading: false,
   codeGuardFileIssues: {},
   codeGuardLiveAlert: null,
+  deepCheckReport: null,
+  deepCheckRunning: false,
+  deepCheckInstalling: {},
+  deepCheckInstallLogs: {},
+  deepCheckInstallOutcome: {},
   diffViewOpen: false,
   diffLayout: 'side-by-side',
   diffScope: 'session',
@@ -775,7 +835,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     applyThemeToDocument(
       settings.theme,
       settings.hackerScanlines,
-      settings.hackerMode?.enabled ?? false
+      settings.hackerMode?.enabled ?? false,
+      settings.hackerMode?.rainMode ?? 'side-panel',
+      resolveCinemaThemeOverride(settings)
     );
     set((state) => ({
       settings,
@@ -817,7 +879,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     applyThemeToDocument(
       optimistic.theme,
       optimistic.hackerScanlines,
-      optimistic.hackerMode.enabled
+      optimistic.hackerMode.enabled,
+      optimistic.hackerMode.rainMode ?? 'side-panel',
+      resolveCinemaThemeOverride(optimistic)
     );
     set({ settings: optimistic });
 
@@ -826,7 +890,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       applyThemeToDocument(
         persisted.theme,
         persisted.hackerScanlines,
-        persisted.hackerMode.enabled
+        persisted.hackerMode.enabled,
+        persisted.hackerMode.rainMode ?? 'side-panel',
+        resolveCinemaThemeOverride(persisted)
       );
       set({ settings: persisted });
     }
@@ -860,7 +926,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await get().updateSettings(patch);
   },
 
-  setSettingsOpen: (open) => set({ settingsOpen: open }),
+  setSettingsOpen: (open, initialTab) =>
+    set({ settingsOpen: open, settingsInitialTab: open ? (initialTab ?? null) : null }),
   setCliDockOpen: (open) => set({ cliDockOpen: open }),
   openCliAgent: (agent) => set({ activeCliAgent: agent, cliDockOpen: true }),
   closeCliPanel: () => set({ cliDockOpen: false, activeCliAgent: null }),
@@ -897,6 +964,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     turnIndex
   ) => {
     if (typeof window === 'undefined' || !window.showcode) return;
+    cancelLiveReplay();
     set({
       loadingSessionHistory: true,
       selectedSessionId: sessionId,
@@ -929,6 +997,67 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     } catch {
       set({ loadingSessionHistory: false });
     }
+  },
+
+  // Jumps straight to the active live turn first (fastest possible open from Windows notification),
+  // then silently backfills the preceding 2 turns into the timeline without flickering any pane.
+  openProjectFromBackground: async (workspacePath, agent) => {
+    if (typeof window === 'undefined' || !window.showcode || !workspacePath) return;
+    await window.showcode.selectWorkspace(workspacePath, agent);
+    const sessions = await window.showcode.listWorkspaceSessions(workspacePath);
+    if (sessions.length === 0) return;
+
+    const sorted = [...sessions].sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+    const chosen =
+      (agent ? sorted.find((s) => s.agent === agent) : undefined) ?? sorted[0]!;
+
+    const turns = await window.showcode.listSessionTurns(chosen.id);
+    if (turns.length <= 1) {
+      await get().loadProjectSession(chosen.id, 'last-3-turns', false);
+      return;
+    }
+
+    const latestTurnIdx = turns[turns.length - 1]!.turnIndex;
+    await get().loadProjectSession(chosen.id, 'single-turn', false, latestTurnIdx);
+
+    // Backfill the prior 2 turns smoothly in the background while staying on the same session
+    const targetSessionId = chosen.id;
+    window.setTimeout(async () => {
+      if (get().selectedSessionId !== targetSessionId) return;
+      const olderTurnIndices = turns
+        .slice(Math.max(0, turns.length - 3), turns.length - 1)
+        .map((tr) => tr.turnIndex)
+        .reverse();
+      if (olderTurnIndices.length === 0) return;
+
+      const olderChunks = await Promise.all(
+        olderTurnIndices.map((idx) =>
+          window.showcode.getSessionTurnEvents(targetSessionId, idx).catch(() => [])
+        )
+      );
+      if (get().selectedSessionId !== targetSessionId) return;
+
+      const olderFlat = olderChunks.flat().reverse();
+      if (olderFlat.length === 0) return;
+
+      set((state) => {
+        const seenIds = new Set(state.events.map((e) => e.id));
+        const uniqueOlder = olderFlat.filter((e) => !seenIds.has(e.id));
+        if (uniqueOlder.length === 0) return state;
+        const meta = state.loadedSessionMeta;
+        return {
+          events: [...state.events, ...uniqueOlder],
+          loadedSessionMeta: meta
+            ? {
+                ...meta,
+                mode: 'last-3-turns',
+                loadedTurns: Math.min(3, meta.totalTurns),
+                hasMoreTurns: meta.totalTurns > 3,
+              }
+            : meta,
+        };
+      });
+    }, 160);
   },
 
   setCliChatOpen: (open) => set({ cliChatOpen: open }),
@@ -1380,7 +1509,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     })),
 
   setTerminalOpen: (open) => set({ terminalOpen: open }),
-  resetSession: () =>
+  resetSession: () => {
+    cancelLiveReplay();
     set({
       tabs: [],
       paneOrder: [],
@@ -1403,11 +1533,63 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       codeGuardReport: null,
       codeGuardFileIssues: {},
       codeGuardLiveAlert: null,
+      deepCheckReport: null,
+      deepCheckRunning: false,
+      deepCheckInstalling: {},
+      deepCheckInstallLogs: {},
+      deepCheckInstallOutcome: {},
       diffViewOpen: false,
       incomingActivityPrompt: null,
       externalProjectReads: {},
       agentStatus: { agent: 'antigravity', status: 'idle', message: '' },
-    }),
+    });
+  },
+  replayCurrentSession: () => {
+    const currentEvents = get().events;
+    if (currentEvents.length === 0) return;
+    cancelLiveReplay();
+    const chronological: ShowCodeEvent[] = currentEvents
+      .slice()
+      .reverse()
+      .map((evt) => ({ ...evt, hydrated: false }));
+
+    set({
+      tabs: [],
+      paneOrder: [],
+      lastActivePaneId: null,
+      lastActivePaneTick: 0,
+      activeTabId: null,
+      events: [],
+      terminalLines: [],
+      terminalOpen: false,
+      stats: { filesTouched: 0, linesAdded: 0, linesRemoved: 0 },
+      touchedFilesSet: {},
+      manualPausedFollow: false,
+      fileChanges: {},
+      currentTurnId: 0,
+      diffViewOpen: false,
+      projectGraphOpen: false,
+      highlightedReadRange: null,
+    });
+
+    let cursor = 0;
+    const chunkSize = 2;
+    const step = () => {
+      if (cursor >= chronological.length) {
+        liveReplayTimer = null;
+        return;
+      }
+      const slice = chronological.slice(cursor, cursor + chunkSize);
+      cursor += chunkSize;
+      get().ingestEventsBatch(slice);
+      if (cursor < chronological.length) {
+        liveReplayTimer = setTimeout(step, 140);
+      } else {
+        liveReplayTimer = null;
+      }
+    };
+    step();
+  },
   setManualPausedFollow: (paused) => set({ manualPausedFollow: paused }),
   setDiffViewOpen: (open) => set({ diffViewOpen: open }),
   setDiffLayout: (layout) => set({ diffLayout: layout }),
@@ -1430,6 +1612,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }),
   setExplorerCollapsed: (collapsed) => set({ explorerCollapsed: collapsed }),
   setActivityCollapsed: (collapsed) => set({ activityCollapsed: collapsed }),
+  setHackerDeckOpen: (open) => set({ hackerDeckOpen: open }),
+  toggleHackerDeckOpen: () => set((s) => ({ hackerDeckOpen: !s.hackerDeckOpen })),
   dismissProjectSwitchNotice: () => set({ projectSwitchNotice: null }),
   dismissIncomingActivityPrompt: () => set({ incomingActivityPrompt: null }),
   acceptIncomingActivityPrompt: async () => {
@@ -1485,16 +1669,53 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
+  refreshWorkspaceBundle: async () => {
+    const wp = get().workspacePath;
+    if (!wp || typeof window === 'undefined' || !window.showcode) return;
+    const reqId = ++codeGuardScanSeq;
+    set({ codeGuardLoading: true, projectAnalysisLoading: true });
+    try {
+      const bundle = await window.showcode.scanWorkspaceBundle(wp);
+      if (reqId !== codeGuardScanSeq) return;
+      if (get().workspacePath === wp && bundle) {
+        const grouped: Record<string, CodeGuardIssue[]> = {};
+        if (bundle.codeGuardReport) {
+          for (const iss of bundle.codeGuardReport.issues) {
+            const key = normalizePathForMatch(iss.filePath);
+            if (!grouped[key]) grouped[key] = [];
+            grouped[key]!.push(iss);
+          }
+        }
+        set({
+          projectAnalysis: bundle.analysis ?? get().projectAnalysis,
+          projectAnalysisLoading: false,
+          codeGuardReport: bundle.codeGuardReport,
+          codeGuardFileIssues: grouped,
+          codeGuardLoading: false,
+        });
+      } else {
+        set({ codeGuardLoading: false, projectAnalysisLoading: false });
+      }
+    } catch {
+      if (reqId === codeGuardScanSeq) {
+        set({ codeGuardLoading: false, projectAnalysisLoading: false });
+      }
+    }
+  },
+
   openProjectGraph: (focusFilePath, mode) => {
     const state = get();
     set({
       projectGraphOpen: true,
       codeGuardOpen: false,
+      ...(state.settings.reasoningFlowPosition === 'fullscreen'
+        ? { reasoningFlowOpen: false }
+        : {}),
       projectGraphFocusFile:
         focusFilePath !== undefined ? focusFilePath : state.projectGraphFocusFile,
       projectGraphMode: mode ?? state.projectGraphMode,
     });
-    if (!state.projectAnalysis && state.workspacePath) {
+    if (!state.projectAnalysis && !state.projectAnalysisLoading && state.workspacePath) {
       void get().refreshProjectAnalysis();
     }
   },
@@ -1508,30 +1729,57 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({
       codeGuardOpen: true,
       projectGraphOpen: false,
+      ...(state.settings.reasoningFlowPosition === 'fullscreen'
+        ? { reasoningFlowOpen: false }
+        : {}),
       codeGuardFocusFile:
         focusFilePath !== undefined ? focusFilePath : null,
     });
-    if (state.workspacePath) {
-      void get().refreshCodeGuardReport();
+    if (state.workspacePath && !state.codeGuardLoading && !state.codeGuardReport) {
+      void get().refreshWorkspaceBundle();
     }
   },
 
   closeCodeGuard: () => set({ codeGuardOpen: false, codeGuardFocusFile: null }),
 
+  openReasoningFlow: () => {
+    const state = get();
+    const isFull = (state.settings.reasoningFlowPosition ?? 'fullscreen') === 'fullscreen';
+    set({
+      reasoningFlowOpen: true,
+      reasoningFlowFocusTick: state.reasoningFlowFocusTick + 1,
+      ...(isFull ? { codeGuardOpen: false, projectGraphOpen: false } : {}),
+    });
+  },
+
+  closeReasoningFlow: () => set({ reasoningFlowOpen: false }),
+
+  toggleReasoningFlow: () => {
+    const state = get();
+    if (state.reasoningFlowOpen) {
+      set({ reasoningFlowOpen: false });
+    } else {
+      get().openReasoningFlow();
+    }
+  },
+
+  startCinemaDemoTour: () => set({ cinemaDemoTourActive: true }),
+  stopCinemaDemoTour: () => set({ cinemaDemoTourActive: false }),
+
   refreshCodeGuardReport: async () => {
     const wp = get().workspacePath;
     if (!wp || typeof window === 'undefined' || !window.showcode) return;
+    const reqId = ++codeGuardScanSeq;
     set({ codeGuardLoading: true });
     try {
       const report = await window.showcode.auditWorkspaceCodeGuard(wp);
-      if (get().workspacePath === wp) {
+      if (reqId !== codeGuardScanSeq) return;
+      if (get().workspacePath === wp && report) {
         const grouped: Record<string, CodeGuardIssue[]> = {};
-        if (report) {
-          for (const iss of report.issues) {
-            const key = normalizePathForMatch(iss.filePath);
-            if (!grouped[key]) grouped[key] = [];
-            grouped[key]!.push(iss);
-          }
+        for (const iss of report.issues) {
+          const key = normalizePathForMatch(iss.filePath);
+          if (!grouped[key]) grouped[key] = [];
+          grouped[key]!.push(iss);
         }
         set({
           codeGuardReport: report,
@@ -1542,8 +1790,113 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         set({ codeGuardLoading: false });
       }
     } catch {
-      set({ codeGuardLoading: false });
+      if (reqId === codeGuardScanSeq) {
+        set({ codeGuardLoading: false });
+      }
     }
+  },
+
+  runDeepCodeGuard: async (toolIds) => {
+    const wp = get().workspacePath;
+    if (!wp || typeof window === 'undefined' || !window.showcode?.runDeepCodeGuard) return;
+    const reqId = ++deepCheckScanSeq;
+    set({ deepCheckRunning: true });
+    try {
+      const report = await window.showcode.runDeepCodeGuard(wp, toolIds);
+      if (reqId !== deepCheckScanSeq) return;
+      if (get().workspacePath === wp && report) {
+        const prev = get().deepCheckReport;
+        if (toolIds && toolIds.length > 0 && prev && prev.workspacePath === report.workspacePath) {
+          const replaceSet = new Set(toolIds);
+          const mergedResults = [
+            ...prev.results.filter((r) => !replaceSet.has(r.toolId)),
+            ...report.results,
+          ];
+          const mergedIssues = [
+            ...prev.issues.filter((i) => !i.toolId || !replaceSet.has(i.toolId)),
+            ...report.issues,
+          ];
+          set({
+            deepCheckReport: {
+              ...report,
+              results: mergedResults,
+              issues: mergedIssues,
+            },
+            deepCheckRunning: false,
+          });
+        } else {
+          set({ deepCheckReport: report, deepCheckRunning: false });
+        }
+      } else {
+        set({ deepCheckRunning: false });
+      }
+    } catch {
+      if (reqId === deepCheckScanSeq) {
+        set({ deepCheckRunning: false });
+      }
+    }
+  },
+
+  installDeepCodeGuardTool: async (toolId) => {
+    const wp = get().workspacePath;
+    if (!wp || typeof window === 'undefined' || !window.showcode?.installDeepCheckTool) return;
+    set((state) => ({
+      deepCheckInstalling: { ...state.deepCheckInstalling, [toolId]: true },
+      deepCheckInstallLogs: { ...state.deepCheckInstallLogs, [toolId]: [] },
+      deepCheckInstallOutcome: Object.fromEntries(
+        Object.entries(state.deepCheckInstallOutcome).filter(([k]) => k !== toolId)
+      ),
+    }));
+    await window.showcode.installDeepCheckTool(wp, toolId);
+  },
+
+  cancelDeepCodeGuardInstall: async (toolId) => {
+    if (typeof window === 'undefined' || !window.showcode?.cancelDeepCheckInstall) return;
+    await window.showcode.cancelDeepCheckInstall(toolId);
+  },
+
+  handleDeepCheckInstallEvent: (evt) => {
+    set((state) => {
+      const nextLogs = { ...state.deepCheckInstallLogs };
+      const existing = nextLogs[evt.toolId] ?? [];
+      if (evt.text) {
+        nextLogs[evt.toolId] = [...existing, evt.text].slice(-120);
+      }
+      if (evt.kind === 'done') {
+        const nextInstalling = { ...state.deepCheckInstalling, [evt.toolId]: false };
+        const nextOutcome = {
+          ...state.deepCheckInstallOutcome,
+          [evt.toolId]: {
+            verified: Boolean(evt.verified),
+            version: evt.version ?? null,
+            exitCode: evt.exitCode,
+            cancelled: evt.cancelled,
+          },
+        };
+        const nextReport = state.deepCheckReport
+          ? {
+              ...state.deepCheckReport,
+              tools: state.deepCheckReport.tools.map((tool) =>
+                tool.id === evt.toolId && evt.verified
+                  ? {
+                      ...tool,
+                      installed: true,
+                      version: evt.version ?? tool.version,
+                      resolvedPath: evt.resolvedPath ?? tool.resolvedPath,
+                    }
+                  : tool
+              ),
+            }
+          : null;
+        return {
+          deepCheckInstallLogs: nextLogs,
+          deepCheckInstalling: nextInstalling,
+          deepCheckInstallOutcome: nextOutcome,
+          deepCheckReport: nextReport,
+        };
+      }
+      return { deepCheckInstallLogs: nextLogs };
+    });
   },
 
   auditLiveFile: async (filePath, content) => {
@@ -1778,10 +2131,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       let nextExternalProjectReads = state.externalProjectReads;
       let nextProjectGraphOpen = state.projectGraphOpen;
       let nextProjectGraphFocusFile = state.projectGraphFocusFile;
+      let nextCodeGuardOpen = state.codeGuardOpen;
+      let nextCodeGuardFocusFile = state.codeGuardFocusFile;
+      let nextCodeGuardReport = state.codeGuardReport;
+      let nextCodeGuardFileIssues = state.codeGuardFileIssues;
+      let nextCodeGuardLiveAlert = state.codeGuardLiveAlert;
+      let nextDeepCheckReport = state.deepCheckReport;
+      let nextDeepCheckRunning = state.deepCheckRunning;
       let nextDiffViewOpen = state.diffViewOpen;
       let nextProjectAnalysis = state.projectAnalysis;
       let nextGitDiffStats = state.gitDiffStats;
       let nextWorkspace = state.workspacePath;
+      let countsDirty = false;
+      const treeStatusUpdates = new Map<string, FileTreeNode['status']>();
 
       const shouldStreamOpen =
         state.settings.fileOpenAnimation === 'stream-all' ||
@@ -1943,8 +2305,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             nextAgentStatus = {
               ...nextAgentStatus,
               agent: event.agent,
-              status: 'thinking',
-              message: event.promptSummary || nextAgentStatus.message,
+              status: isHydrated ? 'idle' : 'thinking',
+              message: isHydrated
+                ? nextAgentStatus.message
+                : event.promptSummary || nextAgentStatus.message,
             };
             break;
           }
@@ -2016,8 +2380,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               nextDiffViewOpen = false;
               nextProjectGraphOpen = false;
               nextProjectGraphFocusFile = null;
+              nextCodeGuardOpen = false;
+              nextCodeGuardFocusFile = null;
+              nextCodeGuardReport = null;
+              nextCodeGuardFileIssues = {};
+              nextCodeGuardLiveAlert = null;
+              nextDeepCheckReport = null;
+              nextDeepCheckRunning = false;
+              deepCheckScanSeq += 1;
               nextProjectAnalysis = null;
               nextGitDiffStats = {};
+              countsDirty = false;
+              treeStatusUpdates.clear();
               lastGuardAlertIdByFile.clear();
               nextProjectSwitchNotice = {
                 fromName: extractFileName(prevWs),
@@ -2095,8 +2469,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             }
             nextAgentStatus = {
               agent: event.agent,
-              status: event.status,
-              message: event.message,
+              status: isHydrated ? 'idle' : event.status,
+              message: isHydrated
+                ? event.status === 'idle'
+                  ? event.message
+                  : ''
+                : event.message,
               model: event.model ?? nextAgentStatus.model,
             };
             break;
@@ -2161,7 +2539,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               nextActiveTabId = tabId;
             }
             pinPane(tabId);
-            nextFileTree = updateTreeNodeStatus(nextFileTree, event.filePath, 'active');
+            treeStatusUpdates.set(event.filePath, 'active');
             break;
           }
 
@@ -2191,7 +2569,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               nextActiveTabId = tabId;
             }
             pinPane(tabId);
-            nextFileTree = updateTreeNodeStatus(nextFileTree, event.filePath, 'active');
+            treeStatusUpdates.set(event.filePath, 'active');
             break;
           }
 
@@ -2204,7 +2582,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               nextActiveTabId = tabId;
             }
             pinPane(tabId);
-            nextFileTree = updateTreeNodeStatus(nextFileTree, event.filePath, 'active');
+            treeStatusUpdates.set(event.filePath, 'active');
             break;
           }
 
@@ -2318,17 +2696,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             }
             pinPane(tabId);
             nextTouched[event.filePath] = true;
-            const projected = projectScopedFileCounts(
-              nextFileChanges,
-              nextTabs,
-              nextCurrentTurnId,
-              state.diffCounterScope,
-              nextGitDiffStats
-            );
-            nextFileChanges = projected.fileChanges;
-            nextTabs = projected.tabs;
-            nextStats = projected.stats;
-            nextFileTree = updateTreeNodeStatus(nextFileTree, event.filePath, 'modified');
+            countsDirty = true;
+            treeStatusUpdates.set(event.filePath, 'modified');
             if (
               !isHydrated &&
               (state.settings.codeGuard?.enabled ?? true) &&
@@ -2392,17 +2761,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             }
             pinPane(tabId);
             nextTouched[event.filePath] = true;
-            const projected = projectScopedFileCounts(
-              nextFileChanges,
-              nextTabs,
-              nextCurrentTurnId,
-              state.diffCounterScope,
-              nextGitDiffStats
-            );
-            nextFileChanges = projected.fileChanges;
-            nextTabs = projected.tabs;
-            nextStats = projected.stats;
-            nextFileTree = updateTreeNodeStatus(nextFileTree, event.filePath, 'created');
+            countsDirty = true;
+            treeStatusUpdates.set(event.filePath, 'created');
             if (
               !isHydrated &&
               (state.settings.codeGuard?.enabled ?? true) &&
@@ -2451,21 +2811,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               editCount: (prevChange?.editCount ?? 0) + 1,
               updatedAt: event.timestamp,
             };
-            const projected = projectScopedFileCounts(
-              nextFileChanges,
-              nextTabs,
-              nextCurrentTurnId,
-              state.diffCounterScope,
-              nextGitDiffStats
-            );
-            nextFileChanges = projected.fileChanges;
-            nextStats = projected.stats;
+            countsDirty = true;
             nextTabs = nextTabs.filter((t) => t.filePath !== event.filePath);
             nextPaneOrder = nextPaneOrder.filter((id) => id !== event.filePath);
             if (nextActiveTabId === event.filePath) {
               nextActiveTabId = nextTabs[nextTabs.length - 1]?.id ?? null;
             }
-            nextFileTree = updateTreeNodeStatus(nextFileTree, event.filePath, 'deleted');
+            treeStatusUpdates.set(event.filePath, 'deleted');
             break;
           }
 
@@ -2518,6 +2870,23 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
       }
 
+      // Apply expensive projections ONCE per batch instead of per event (avoids O(N²) stalls on 30-40 file bursts)
+      if (countsDirty) {
+        const projected = projectScopedFileCounts(
+          nextFileChanges,
+          nextTabs,
+          nextCurrentTurnId,
+          state.diffCounterScope,
+          nextGitDiffStats
+        );
+        nextFileChanges = projected.fileChanges;
+        nextTabs = projected.tabs;
+        nextStats = projected.stats;
+      }
+      if (treeStatusUpdates.size > 0) {
+        nextFileTree = applyTreeStatusUpdates(nextFileTree, treeStatusUpdates);
+      }
+
       return {
         events: nextEvents,
         tabs: nextTabs,
@@ -2539,6 +2908,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         externalProjectReads: nextExternalProjectReads,
         projectGraphOpen: nextProjectGraphOpen,
         projectGraphFocusFile: nextProjectGraphFocusFile,
+        codeGuardOpen: nextCodeGuardOpen,
+        codeGuardFocusFile: nextCodeGuardFocusFile,
+        codeGuardReport: nextCodeGuardReport,
+        codeGuardFileIssues: nextCodeGuardFileIssues,
+        codeGuardLiveAlert: nextCodeGuardLiveAlert,
+        deepCheckReport: nextDeepCheckReport,
+        deepCheckRunning: nextDeepCheckRunning,
         diffViewOpen: nextDiffViewOpen,
         projectAnalysis: nextProjectAnalysis,
         gitDiffStats: nextGitDiffStats,
@@ -2547,19 +2923,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
 
     if (pendingLiveAudits.length > 0 && typeof window !== 'undefined' && window.showcode) {
-      const latestByKey = new Map<string, { filePath: string; content: string }>();
       for (const item of pendingLiveAudits) {
-        latestByKey.set(normalizePathForMatch(item.filePath), item);
+        liveGuardAuditQueue.set(normalizePathForMatch(item.filePath), item);
       }
-      for (const [key, item] of latestByKey.entries()) {
-        const prevTimer = liveGuardAuditTimers.get(key);
-        if (prevTimer) clearTimeout(prevTimer);
-        const timer = setTimeout(() => {
-          liveGuardAuditTimers.delete(key);
-          void get().auditLiveFile(item.filePath, item.content);
-        }, 350);
-        liveGuardAuditTimers.set(key, timer);
-      }
+      const scheduleDrain = () => {
+        if (liveGuardDrainTimer !== null || liveGuardAuditQueue.size === 0) return;
+        liveGuardDrainTimer = setTimeout(() => {
+          liveGuardDrainTimer = null;
+          const entries = Array.from(liveGuardAuditQueue.entries()).slice(0, 2);
+          for (const [key, item] of entries) {
+            liveGuardAuditQueue.delete(key);
+            void get().auditLiveFile(item.filePath, item.content);
+          }
+          if (liveGuardAuditQueue.size > 0) {
+            scheduleDrain();
+          }
+        }, 150);
+      };
+      scheduleDrain();
     }
   },
 }));

@@ -1,8 +1,11 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   IPC_CHANNELS,
   type CliAgentId,
   type CliChatSendRequest,
+  type DeepCheckToolId,
   type DockSplitRequest,
   type PtyStartRequest,
   type SessionLoadMode,
@@ -21,12 +24,18 @@ import {
 } from '../agents/fileSnapshotCache';
 import { getGitNumstatForWorkspace } from '../agents/gitDiffStats';
 import { orchestrator } from '../agents/orchestrator';
-import { analyzeWorkspaceProject } from '../agents/projectAnalyzer';
+import { analysisWorkerClient } from '../agents/analysisWorkerClient';
 import {
   auditFileCodeGuard,
-  auditWorkspaceCodeGuard,
+  ignoreCodeGuardIssue,
   initProjectRulesFile,
+  unignoreCodeGuardIssue,
 } from '../agents/codeGuardAnalyzer';
+import {
+  deepToolInstaller,
+  detectDeepCheckTools,
+  runDeepChecksForWorkspace,
+} from '../agents/codeGuardDeepCheck';
 import { inspectFileXray } from '../agents/codeXrayAnalyzer';
 import { eventBus } from '../bus/eventBus';
 import { settingsStore } from '../store/settingsStore';
@@ -45,7 +54,10 @@ function activateWorkspace(folderPath: string, agentHint?: AgentKind): string {
   return folderPath;
 }
 
-export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): void {
+export function registerIpcHandlers(
+  getMainWindow: () => BrowserWindow | null,
+  onSettingsUpdated?: (settings: AppSettings) => void
+): void {
   ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
     getMainWindow()?.minimize();
   });
@@ -84,6 +96,7 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
     ) {
       await orchestrator.applySettings(updated);
     }
+    onSettingsUpdated?.(updated);
     return updated;
   });
 
@@ -119,9 +132,20 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
     return await getGitNumstatForWorkspace(workspacePath);
   });
 
-  ipcMain.handle(IPC_CHANNELS.WORKSPACE_ANALYZE, (_event, workspacePath: string) => {
+  ipcMain.handle(IPC_CHANNELS.WORKSPACE_ANALYZE, async (_event, workspacePath: string) => {
     if (!workspacePath) return null;
-    return analyzeWorkspaceProject(workspacePath);
+    return await analysisWorkerClient.analyzeOnly(
+      workspacePath,
+      settingsStore.get().codeGuard.respectGitignore
+    );
+  });
+
+  ipcMain.handle(IPC_CHANNELS.WORKSPACE_SCAN_BUNDLE, async (_event, workspacePath: string) => {
+    if (!workspacePath) return null;
+    return await analysisWorkerClient.scanBundle(
+      workspacePath,
+      settingsStore.get().codeGuard
+    );
   });
 
   ipcMain.handle(
@@ -134,9 +158,13 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
 
   ipcMain.handle(
     IPC_CHANNELS.CODE_GUARD_AUDIT_WORKSPACE,
-    (_event, workspacePath: string) => {
+    async (_event, workspacePath: string) => {
       if (!workspacePath) return null;
-      return auditWorkspaceCodeGuard(workspacePath, settingsStore.get().codeGuard);
+      const bundle = await analysisWorkerClient.scanBundle(
+        workspacePath,
+        settingsStore.get().codeGuard
+      );
+      return bundle?.codeGuardReport ?? null;
     }
   );
 
@@ -168,6 +196,70 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
     }
   );
 
+  ipcMain.handle(
+    IPC_CHANNELS.CODE_GUARD_IGNORE_ISSUE,
+    (_event, workspacePath: string, ruleId, relativePath: string) => {
+      if (!workspacePath || !ruleId || !relativePath) {
+        return { ok: false, filePath: '', message: 'Invalid ignore request.' };
+      }
+      return ignoreCodeGuardIssue(
+        workspacePath,
+        ruleId,
+        relativePath,
+        settingsStore.get().codeGuard
+      );
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.CODE_GUARD_UNIGNORE_ISSUE,
+    (_event, workspacePath: string, ruleId, relativePath: string) => {
+      if (!workspacePath || !ruleId || !relativePath) {
+        return { ok: false, filePath: '', message: 'Invalid unignore request.' };
+      }
+      return unignoreCodeGuardIssue(workspacePath, ruleId, relativePath);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.CODE_GUARD_DETECT_DEEP_TOOLS,
+    async (_event, workspacePath: string) => {
+      if (!workspacePath) return [];
+      return await detectDeepCheckTools(workspacePath);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.CODE_GUARD_RUN_DEEP_CHECK,
+    async (_event, workspacePath: string, toolIds?: DeepCheckToolId[]) => {
+      if (!workspacePath) return null;
+      return await runDeepChecksForWorkspace(workspacePath, toolIds);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.CODE_GUARD_INSTALL_DEEP_TOOL,
+    async (_event, workspacePath: string, toolId: DeepCheckToolId) => {
+      if (!workspacePath || !toolId) return;
+      void deepToolInstaller.startInstall(workspacePath, toolId);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.CODE_GUARD_CANCEL_DEEP_INSTALL,
+    (_event, toolId: DeepCheckToolId) => {
+      if (!toolId) return;
+      deepToolInstaller.cancelInstall(toolId);
+    }
+  );
+
+  deepToolInstaller.onEvent((evt) => {
+    const win = getMainWindow();
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(IPC_CHANNELS.CODE_GUARD_DEEP_INSTALL_EVENT, evt);
+    }
+  });
+
   ipcMain.handle(IPC_CHANNELS.FILE_REVEAL, (_event, filePath: string) => {
     if (!filePath) return;
     shell.showItemInFolder(filePath);
@@ -190,8 +282,8 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
 
   ipcMain.handle(
     IPC_CHANNELS.SESSIONS_LIST_FOR_WORKSPACE,
-    (_event, workspacePath: string) => {
-      return orchestrator.listWorkspaceSessions(workspacePath);
+    async (_event, workspacePath: string) => {
+      return await orchestrator.listWorkspaceSessionsAsync(workspacePath);
     }
   );
 
@@ -219,14 +311,14 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
 
   ipcMain.handle(
     IPC_CHANNELS.SESSIONS_LOAD_HISTORY,
-    (
+    async (
       _event,
       sessionId: string,
       mode: SessionLoadMode = 'last-3-turns',
       replayAnimated = false,
       turnIndex?: number
     ) => {
-      return orchestrator.loadSessionHistory(sessionId, mode, replayAnimated, turnIndex);
+      return await orchestrator.loadSessionHistoryAsync(sessionId, mode, replayAnimated, turnIndex);
     }
   );
 
@@ -383,6 +475,31 @@ export function registerIpcHandlers(getMainWindow: () => BrowserWindow | null): 
   ipcMain.handle(IPC_CHANNELS.SHELL_OPEN_EXTERNAL, async (_event, url: string) => {
     if (typeof url === 'string' && url.startsWith('https://')) {
       await shell.openExternal(url);
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.BACKGROUND_TEST_NOTIFICATION, () => {
+    if (!Notification.isSupported()) {
+      return { ok: false, message: 'OS notifications are not supported on this system.' };
+    }
+    try {
+      const lang = settingsStore.get().language;
+      const iconPath = join(__dirname, '../../build/icon.ico');
+      const notif = new Notification({
+        title: lang === 'ar' ? 'ShowCode · اختبار الإشعار' : 'ShowCode · Notification Test',
+        body: lang === 'ar' ? 'إشعارات النظام شغّالة بنجاح!' : 'Windows notifications are working!',
+        ...(existsSync(iconPath) ? { icon: iconPath } : {}),
+      });
+      notif.on('failed', (_ev, err) => {
+        console.warn('[ShowCode Test Notification failed]', err);
+      });
+      notif.show();
+      return {
+        ok: true,
+        message: lang === 'ar' ? 'تم إرسال الإشعار التجريبي.' : 'Test notification sent.',
+      };
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
     }
   });
 }

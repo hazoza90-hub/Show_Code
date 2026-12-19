@@ -6,6 +6,15 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   main: {
     plugins: [externalizeDepsPlugin()],
+    build: {
+      rollupOptions: {
+        input: {
+          index: resolve(__dirname, 'src/main/index.ts'),
+          analysisWorker: resolve(__dirname, 'src/main/agents/analysisWorker.ts'),
+          sessionWorker: resolve(__dirname, 'src/main/agents/sessionWorker.ts'),
+        },
+      },
+    },
     resolve: {
       alias: {
         '@shared': resolve(__dirname, 'src/shared'),

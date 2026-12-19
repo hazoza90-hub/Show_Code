@@ -2,7 +2,9 @@ import type { ShowCodeEventInput } from '../../../shared/types/events.ts';
 import {
   countLineDiff,
   languageFor,
+  resolveSafeWorkspaceDir,
   resolveToolPath,
+  resolveWorkspaceForFile,
   shouldIgnoreToolFile,
   type ParserHelpers,
 } from './parserContext.ts';
@@ -48,16 +50,20 @@ function mapClaudeToolUse(
     const limit = Number(input.limit ?? totalLines) || totalLines;
     const endLine = Math.min(totalLines, offset + limit - 1);
 
+    const fileWorkspace = resolveWorkspaceForFile(filePath);
+
     events.push({
       type: 'agent:status',
       agent: 'claude-code',
       status: 'reading',
       model,
+      workspacePath: fileWorkspace,
       message: `Reading ${filePath.split(/[/\\]/).pop()}`,
     });
     events.push({
       type: 'file:open',
       agent: 'claude-code',
+      workspacePath: fileWorkspace,
       filePath,
       content,
       language: languageFor(filePath),
@@ -67,6 +73,7 @@ function mapClaudeToolUse(
     events.push({
       type: 'file:read',
       agent: 'claude-code',
+      workspacePath: fileWorkspace,
       filePath,
       content,
       lineStart: offset,
@@ -80,16 +87,19 @@ function mapClaudeToolUse(
     if (shouldIgnoreToolFile(filePath, helpers.activeWorkspace)) return [];
 
     if (isPreHook) {
+      const fileWorkspace = resolveWorkspaceForFile(filePath);
       events.push({
         type: 'agent:status',
         agent: 'claude-code',
         status: 'editing',
         model,
+        workspacePath: fileWorkspace,
         message: `Editing ${filePath.split(/[/\\]/).pop()}`,
       });
       events.push({
         type: 'file:edit:start',
         agent: 'claude-code',
+        workspacePath: fileWorkspace,
         filePath,
         lineStart: 1,
         lineEnd: 1,
@@ -147,16 +157,20 @@ function mapClaudeToolUse(
     if (!oldContent && !newContent) return [];
     helpers.cache.set(filePath, newContent);
 
+    const fileWorkspace = resolveWorkspaceForFile(filePath);
+
     events.push({
       type: 'agent:status',
       agent: 'claude-code',
       status: 'editing',
       model,
+      workspacePath: fileWorkspace,
       message: `Edited ${filePath.split(/[/\\]/).pop()}`,
     });
     events.push({
       type: 'file:open',
       agent: 'claude-code',
+      workspacePath: fileWorkspace,
       filePath,
       content: oldContent,
       language: languageFor(filePath),
@@ -167,6 +181,7 @@ function mapClaudeToolUse(
       events.push({
         type: 'file:edit:apply',
         agent: 'claude-code',
+        workspacePath: fileWorkspace,
         filePath,
         oldContent,
         newContent,
@@ -181,12 +196,15 @@ function mapClaudeToolUse(
     const filePath = resolveToolPath(String(input.file_path ?? ''), effectiveCwd);
     if (shouldIgnoreToolFile(filePath, helpers.activeWorkspace)) return [];
 
+    const fileWorkspace = resolveWorkspaceForFile(filePath);
+
     if (isPreHook) {
       events.push({
         type: 'agent:status',
         agent: 'claude-code',
         status: 'editing',
         model,
+        workspacePath: fileWorkspace,
         message: `Writing ${filePath.split(/[/\\]/).pop()}`,
       });
       return events;
@@ -203,6 +221,7 @@ function mapClaudeToolUse(
       agent: 'claude-code',
       status: 'editing',
       model,
+      workspacePath: fileWorkspace,
       message: `Writing ${filePath.split(/[/\\]/).pop()}`,
     });
 
@@ -211,6 +230,7 @@ function mapClaudeToolUse(
       events.push({
         type: 'file:edit:apply',
         agent: 'claude-code',
+        workspacePath: fileWorkspace,
         filePath,
         oldContent: prevCached,
         newContent,
@@ -221,6 +241,7 @@ function mapClaudeToolUse(
       events.push({
         type: 'file:create',
         agent: 'claude-code',
+        workspacePath: fileWorkspace,
         filePath,
         content: newContent,
         language: languageFor(filePath),
@@ -233,16 +254,19 @@ function mapClaudeToolUse(
     const command = String(input.command ?? '');
     if (!command) return [];
     const sessionId = `cc_${Date.now()}`;
+    const cmdWorkspace = resolveSafeWorkspaceDir(effectiveCwd);
     events.push({
       type: 'agent:status',
       agent: 'claude-code',
       status: 'running',
       model,
+      workspacePath: cmdWorkspace,
       message: String(input.description ?? command),
     });
     events.push({
       type: 'terminal:run',
       agent: 'claude-code',
+      workspacePath: cmdWorkspace,
       command,
       cwd: effectiveCwd ?? undefined,
       sessionId,

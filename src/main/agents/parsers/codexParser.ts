@@ -2,7 +2,9 @@ import type { ShowCodeEventInput } from '../../../shared/types/events.ts';
 import {
   countLineDiff,
   languageFor,
+  resolveSafeWorkspaceDir,
   resolveToolPath,
+  resolveWorkspaceForFile,
   shouldIgnoreToolFile,
   type ParserHelpers,
 } from './parserContext.ts';
@@ -213,16 +215,19 @@ export function parseCodexJsonlLine(
               .map((l) => l.slice(1))
               .join('\n');
             const content = diskText ?? fallbackText;
+            const fileWorkspace = resolveWorkspaceForFile(filePath);
             helpers.cache.set(filePath, content);
             events.push({
               type: 'agent:status',
               agent: 'codex',
               status: 'editing',
+              workspacePath: fileWorkspace,
               message: `Creating ${filePath.split(/[/\\]/).pop()}`,
             });
             events.push({
               type: 'file:create',
               agent: 'codex',
+              workspacePath: fileWorkspace,
               filePath,
               content,
               language: languageFor(filePath),
@@ -235,17 +240,20 @@ export function parseCodexJsonlLine(
             if (prevCached === undefined || diskText === null || diskText === prevCached) {
               newContent = reconstructPatchedText(oldContent, op.bodyLines);
             }
+            const fileWorkspace = resolveWorkspaceForFile(filePath);
             helpers.cache.set(filePath, newContent);
             const diff = countLineDiff(oldContent, newContent);
             events.push({
               type: 'agent:status',
               agent: 'codex',
               status: 'editing',
+              workspacePath: fileWorkspace,
               message: `Editing ${filePath.split(/[/\\]/).pop()}`,
             });
             events.push({
               type: 'file:open',
               agent: 'codex',
+              workspacePath: fileWorkspace,
               filePath,
               content: oldContent,
               language: languageFor(filePath),
@@ -255,6 +263,7 @@ export function parseCodexJsonlLine(
               events.push({
                 type: 'file:edit:apply',
                 agent: 'codex',
+                workspacePath: fileWorkspace,
                 filePath,
                 oldContent,
                 newContent,
@@ -274,17 +283,21 @@ export function parseCodexJsonlLine(
       ) {
         const command = String(args.command ?? args.cmd ?? '');
         if (command) {
+          const cmdCwd = typeof args.workdir === 'string' ? args.workdir : undefined;
+          const cmdWorkspace = resolveSafeWorkspaceDir(cmdCwd);
           events.push({
             type: 'agent:status',
             agent: 'codex',
             status: 'running',
+            workspacePath: cmdWorkspace,
             message: command,
           });
           events.push({
             type: 'terminal:run',
             agent: 'codex',
+            workspacePath: cmdWorkspace,
             command,
-            cwd: typeof args.workdir === 'string' ? args.workdir : undefined,
+            cwd: cmdCwd,
             sessionId: `cx_${Date.now()}`,
           });
         }
@@ -301,15 +314,18 @@ export function parseCodexJsonlLine(
         const lineCount = content ? content.split(/\r?\n/).length : 1;
         const startLine = Number(args.offset ?? args.start_line ?? 1) || 1;
         const endLine = Number(args.limit ?? args.end_line ?? lineCount) || lineCount;
+        const fileWorkspace = resolveWorkspaceForFile(filePath);
         events.push({
           type: 'agent:status',
           agent: 'codex',
           status: 'reading',
+          workspacePath: fileWorkspace,
           message: `Reading ${filePath.split(/[/\\]/).pop()}`,
         });
         events.push({
           type: 'file:open',
           agent: 'codex',
+          workspacePath: fileWorkspace,
           filePath,
           content,
           language: languageFor(filePath),

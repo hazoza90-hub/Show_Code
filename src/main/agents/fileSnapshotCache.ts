@@ -5,9 +5,10 @@ import {
   statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join, normalize, resolve } from 'node:path';
+import { basename, dirname, extname, join, normalize, relative, resolve } from 'node:path';
 import type { FileTreeNode } from '../../shared/types/events.ts';
 import type { FsFilterMode } from '../../shared/types/settings.ts';
+import { createGitignoreMatcher } from './gitignoreMatcher.ts';
 
 export const IGNORED_DIRS = new Set([
   '.git',
@@ -15,12 +16,22 @@ export const IGNORED_DIRS = new Set([
   'dist',
   'out',
   'build',
+  'release',
+  'dist-electron',
+  'dist-exe',
+  'coverage',
+  '.turbo',
   '.next',
   '.nuxt',
   '.cache',
+  '.pnpm-store',
+  '.dsh-build',
+  '.artifacts',
   '.venv',
   '__pycache__',
   'target',
+  'vendor',
+  'snapshots',
   '.idea',
   '.vscode',
   'AppData',
@@ -76,6 +87,14 @@ export const BUILD_ARTIFACT_DIRS = new Set([
   'dist',
   'out',
   'build',
+  'release',
+  'dist-electron',
+  'dist-exe',
+  '.dsh-build',
+  '.artifacts',
+  '.desktop-build',
+  'coverage',
+  '.turbo',
   '.next',
   '.nuxt',
 ]);
@@ -371,9 +390,15 @@ export function inferWorkspaceRoot(filePath: string): string {
 export function scanWorkspaceTree(
   rootPath: string,
   maxDepth = 12,
-  maxEntries = 5000
+  maxEntries = 5000,
+  options?: { respectGitignore?: boolean }
 ): FileTreeNode[] {
   if (isUnsafeWorkspaceRoot(rootPath)) return [];
+  const resolvedRoot = resolve(rootPath);
+  const gitignore =
+    options?.respectGitignore === false
+      ? null
+      : createGitignoreMatcher(resolvedRoot);
   let seen = 0;
 
   const walk = (dirPath: string, depth: number): FileTreeNode[] => {
@@ -394,6 +419,10 @@ export function scanWorkspaceTree(
     const nodes: FileTreeNode[] = [];
     for (const entry of entries) {
       if (seen >= maxEntries) break;
+      const full = join(dirPath, entry.name);
+      const relPosix = gitignore?.hasRules
+        ? relative(resolvedRoot, full).replace(/\\/g, '/')
+        : '';
       if (entry.isDirectory()) {
         const lowerName = entry.name.toLowerCase();
         if (
@@ -401,12 +430,12 @@ export function scanWorkspaceTree(
           lowerName === 'appdata' ||
           lowerName === 'onedrive' ||
           BUILD_ARTIFACT_DIRS.has(lowerName) ||
-          entry.name.startsWith('.')
+          entry.name.startsWith('.') ||
+          (gitignore?.hasRules && gitignore.isIgnored(relPosix, true))
         ) {
           continue;
         }
         seen += 1;
-        const full = join(dirPath, entry.name);
         nodes.push({
           name: entry.name,
           path: full,
@@ -415,8 +444,8 @@ export function scanWorkspaceTree(
         });
       } else if (entry.isFile()) {
         if (BINARY_EXTS.has(extname(entry.name).toLowerCase())) continue;
-        const full = join(dirPath, entry.name);
         if (isBuildArtifactPath(full)) continue;
+        if (gitignore?.hasRules && gitignore.isIgnored(relPosix, false)) continue;
         seen += 1;
         nodes.push({
           name: entry.name,
@@ -429,7 +458,7 @@ export function scanWorkspaceTree(
     return nodes;
   };
 
-  return walk(rootPath, 0);
+  return walk(resolvedRoot, 0);
 }
 
 export function safeReadTextFile(filePath: string): string | null {
@@ -485,8 +514,17 @@ export class FileSnapshotCache {
     this.cache.clear();
   }
 
-  seedWorkspace(rootPath: string, maxFiles = 1500): void {
+  seedWorkspace(
+    rootPath: string,
+    maxFiles = 1500,
+    options?: { respectGitignore?: boolean }
+  ): void {
     if (isUnsafeWorkspaceRoot(rootPath)) return;
+    const resolvedRoot = resolve(rootPath);
+    const gitignore =
+      options?.respectGitignore === false
+        ? null
+        : createGitignoreMatcher(resolvedRoot);
     let seeded = 0;
 
     const walk = (dir: string, depth: number): void => {
@@ -501,6 +539,9 @@ export class FileSnapshotCache {
       for (const entry of entries) {
         if (seeded >= maxFiles) break;
         const full = join(dir, entry.name);
+        const relPosix = gitignore?.hasRules
+          ? relative(resolvedRoot, full).replace(/\\/g, '/')
+          : '';
         if (entry.isDirectory()) {
           const lowerName = entry.name.toLowerCase();
           if (
@@ -508,7 +549,8 @@ export class FileSnapshotCache {
             lowerName === 'appdata' ||
             lowerName === 'onedrive' ||
             BUILD_ARTIFACT_DIRS.has(lowerName) ||
-            entry.name.startsWith('.')
+            entry.name.startsWith('.') ||
+            (gitignore?.hasRules && gitignore.isIgnored(relPosix, true))
           ) {
             continue;
           }
@@ -516,6 +558,7 @@ export class FileSnapshotCache {
         } else if (entry.isFile()) {
           if (BINARY_EXTS.has(extname(entry.name).toLowerCase())) continue;
           if (isBuildArtifactPath(full)) continue;
+          if (gitignore?.hasRules && gitignore.isIgnored(relPosix, false)) continue;
           if (!this.has(full)) {
             const text = safeReadTextFile(full);
             if (text !== null) {
@@ -527,6 +570,73 @@ export class FileSnapshotCache {
       }
     };
 
-    walk(rootPath, 0);
+    walk(resolvedRoot, 0);
+  }
+
+  async seedWorkspaceAsync(
+    rootPath: string,
+    maxFiles = 1500,
+    options?: { respectGitignore?: boolean; shouldCancel?: () => boolean }
+  ): Promise<void> {
+    if (isUnsafeWorkspaceRoot(rootPath)) return;
+    if (options?.shouldCancel?.()) return;
+    const resolvedRoot = resolve(rootPath);
+    const gitignore =
+      options?.respectGitignore === false
+        ? null
+        : createGitignoreMatcher(resolvedRoot);
+    let seeded = 0;
+    let lastYield = Date.now();
+    const stack: Array<{ dir: string; depth: number }> = [{ dir: resolvedRoot, depth: 0 }];
+
+    while (stack.length > 0 && seeded < maxFiles) {
+      if (options?.shouldCancel?.()) return;
+      const curr = stack.pop()!;
+      if (curr.depth > 6) continue;
+
+      let entries;
+      try {
+        entries = readdirSync(curr.dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (seeded >= maxFiles || options?.shouldCancel?.()) return;
+        const full = join(curr.dir, entry.name);
+        const relPosix = gitignore?.hasRules
+          ? relative(resolvedRoot, full).replace(/\\/g, '/')
+          : '';
+        if (entry.isDirectory()) {
+          const lowerName = entry.name.toLowerCase();
+          if (
+            IGNORED_DIRS.has(entry.name) ||
+            lowerName === 'appdata' ||
+            lowerName === 'onedrive' ||
+            BUILD_ARTIFACT_DIRS.has(lowerName) ||
+            entry.name.startsWith('.') ||
+            (gitignore?.hasRules && gitignore.isIgnored(relPosix, true))
+          ) {
+            continue;
+          }
+          stack.push({ dir: full, depth: curr.depth + 1 });
+        } else if (entry.isFile()) {
+          if (BINARY_EXTS.has(extname(entry.name).toLowerCase())) continue;
+          if (isBuildArtifactPath(full)) continue;
+          if (gitignore?.hasRules && gitignore.isIgnored(relPosix, false)) continue;
+          if (!this.has(full)) {
+            const text = safeReadTextFile(full);
+            if (text !== null) {
+              this.set(full, text);
+              seeded += 1;
+            }
+          }
+        }
+        if (Date.now() - lastYield >= 8) {
+          await new Promise<void>((r) => setImmediate(r));
+          lastYield = Date.now();
+        }
+      }
+    }
   }
 }

@@ -76,6 +76,7 @@ export function TerminalDrawer() {
 
   return (
     <div
+      data-terminal-pane="true"
       className="shrink-0 border-t"
       style={{
         backgroundColor: 'var(--bg-surface)',

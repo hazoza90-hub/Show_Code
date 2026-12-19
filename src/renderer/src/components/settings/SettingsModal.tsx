@@ -1,17 +1,20 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Clapperboard,
   Cpu,
   History,
   Keyboard,
   Palette,
+  Search,
   ShieldCheck,
   Sliders,
   Volume2,
   X,
+  Zap,
 } from 'lucide-react';
 import type { AgentKind } from '../../../../shared/types/events';
 import type {
+  AgentPresenceStyle,
   AnimationSpeed,
   AspectRatioPreset,
   CodeGuardAlertMode,
@@ -25,16 +28,26 @@ import type {
   FontFamily,
   FsFilterMode,
   GridActivePaneFocus,
+  GridAnimationBudget,
   GridColumns,
   GridMaxPanes,
   GridOverflowMode,
   GridPaneStyle,
   GridTypingConcurrency,
+  CinemaActiveMode,
+  CinemaFlowMode,
+  CinemaViewStyle,
+  HackerIntensity,
+  HackerLayoutMode,
+  HackerRainMode,
+  OrbitalOverflowMode,
   LocalSessionSplitMode,
   ParallelMode,
+  ReasoningFlowPosition,
   SessionGroupBy,
   SessionIsolationMode,
   SessionListFilter,
+  SessionLoadRevealMode,
   SessionSwitchBehavior,
   SpeedStrategy,
   ThemeId,
@@ -42,28 +55,35 @@ import type {
   VscodeSpotlightScope,
   VscodeTypingMode,
 } from '../../../../shared/types/settings';
+import { DEFAULT_SETTINGS } from '../../../../shared/constants/defaults';
 import { useAppStore } from '../../store/useAppStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { THEME_LIST } from '../../styles/themes';
 import { playKeyClick, playTaskComplete } from '../../lib/soundEngine';
 import { AgentLogo, getAgentDisplayName } from '../common/AgentLogo';
+import { searchSettingsIndex } from '../../lib/settingsSearch';
 
 type SettingsTab =
   | 'general'
   | 'agents'
   | 'sessions'
   | 'appearance'
+  | 'hacker'
   | 'typing'
   | 'studio'
   | 'codeGuard';
 
 function SectionCard({
+  sectionId,
+  highlighted = false,
   title,
   subtitle,
   rightSlot,
   accentTitle = false,
   children,
 }: {
+  sectionId?: string;
+  highlighted?: boolean;
   title: string;
   subtitle?: string;
   rightSlot?: ReactNode;
@@ -72,10 +92,12 @@ function SectionCard({
 }) {
   return (
     <section
-      className="space-y-3 rounded-xl border p-4"
+      data-settings-section={sectionId}
+      className="space-y-3 rounded-xl border p-4 transition-all"
       style={{
         backgroundColor: 'var(--bg-elevated)',
-        borderColor: 'var(--border)',
+        borderColor: highlighted ? 'var(--accent)' : 'var(--border)',
+        boxShadow: highlighted ? '0 0 0 2px var(--accent-glow), 0 0 20px var(--accent-glow)' : 'none',
       }}
     >
       <div className="flex items-start justify-between gap-3">
@@ -189,6 +211,7 @@ function OptionButton({
 export function SettingsModal() {
   const { t, language } = useTranslation();
   const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const settingsInitialTab = useAppStore((s) => s.settingsInitialTab);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const settings = useAppStore((s) => s.settings);
   const adapterStatus = useAppStore((s) => s.adapterStatus);
@@ -197,7 +220,17 @@ export function SettingsModal() {
   const toggleHackerMode = useAppStore((s) => s.toggleHackerMode);
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
+
+  useEffect(() => {
+    if (settingsOpen && settingsInitialTab) {
+      setActiveTab(settingsInitialTab);
+    }
+  }, [settingsOpen, settingsInitialTab]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [highlightedSection, setHighlightedSection] = useState<string | null>(null);
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
   const [hookFeedback, setHookFeedback] = useState<string | null>(null);
+  const [notifTestMsg, setNotifTestMsg] = useState<string | null>(null);
   const [vscodeFeedback, setVscodeFeedback] = useState<string | null>(null);
   const [localSessionFeedback, setLocalSessionFeedback] = useState<string | null>(null);
   const [rulesFileFeedback, setRulesFileFeedback] = useState<string | null>(null);
@@ -213,6 +246,7 @@ export function SettingsModal() {
     { id: 'agents', label: t('tabAgentsDocking'), icon: Cpu },
     { id: 'sessions', label: t('tabSessionsReview'), icon: History },
     { id: 'appearance', label: t('tabAppearance'), icon: Palette },
+    { id: 'hacker', label: t('tabHackerMode'), icon: Zap },
     { id: 'typing', label: t('tabTypingGrid'), icon: Keyboard },
     { id: 'codeGuard', label: t('tabCodeGuard'), icon: ShieldCheck },
     { id: 'studio', label: t('tabStudioAudio'), icon: Clapperboard },
@@ -273,27 +307,116 @@ export function SettingsModal() {
     { agent: 'universal-fs', state: adapterStatus.universalFs },
   ];
 
+  const searchResults = searchSettingsIndex(searchQuery);
+
+  const handleJumpToSetting = (tab: SettingsTab, sectionId: string) => {
+    setActiveTab(tab);
+    setSearchQuery('');
+    setHighlightedSection(sectionId);
+    setTimeout(() => {
+      const target = contentScrollRef.current?.querySelector<HTMLElement>(
+        `[data-settings-section="${sectionId}"]`
+      );
+      target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 60);
+    setTimeout(() => {
+      setHighlightedSection((prev) => (prev === sectionId ? null : prev));
+    }, 1700);
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
       <div
-        className="flex h-[640px] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border shadow-2xl"
+        className="flex h-[680px] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border shadow-2xl"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border)',
         }}
       >
-        {/* Header */}
+        {/* Header + Real-Time Settings Search */}
         <div
-          className="flex h-13 shrink-0 items-center justify-between border-b px-5"
+          className="relative flex h-14 shrink-0 items-center justify-between gap-3 border-b px-5"
           style={{ borderColor: 'var(--border)' }}
         >
-          <h2 className="text-base font-bold" style={{ color: 'var(--text-primary)' }}>
+          <h2 className="shrink-0 text-base font-bold" style={{ color: 'var(--text-primary)' }}>
             {t('settingsTitle')}
           </h2>
+
+          <div className="relative max-w-sm flex-1">
+            <Search
+              className="pointer-events-none absolute top-1/2 start-2.5 h-3.5 w-3.5 -translate-y-1/2 opacity-60"
+              style={{ color: 'var(--text-secondary)' }}
+            />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t('settingsSearchPlaceholder')}
+              className="w-full rounded-lg border py-1.5 ps-8 pe-7 text-xs outline-none transition-colors focus:border-[var(--accent)]"
+              style={{
+                backgroundColor: 'var(--bg-app)',
+                borderColor: 'var(--border)',
+                color: 'var(--text-primary)',
+              }}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="absolute top-1/2 end-2 -translate-y-1/2 opacity-60 hover:opacity-100"
+                style={{ color: 'var(--text-secondary)' }}
+                aria-label="Clear search"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+
+            {searchQuery.trim().length > 0 && (
+              <div
+                className="absolute top-[calc(100%+6px)] inset-x-0 z-50 max-h-72 overflow-y-auto rounded-xl border p-1.5 shadow-2xl"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--accent)',
+                }}
+              >
+                {searchResults.length === 0 ? (
+                  <div className="px-3 py-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+                    {t('settingsSearchNoResults')}
+                  </div>
+                ) : (
+                  searchResults.map((res) => {
+                    const tabLabel = tabs.find((tb) => tb.id === res.tab)?.label ?? res.tab;
+                    return (
+                      <button
+                        key={res.id}
+                        type="button"
+                        onClick={() => handleJumpToSetting(res.tab, res.sectionId)}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-start text-xs transition-colors hover:bg-white/[0.06]"
+                      >
+                        <span className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
+                          {language === 'ar' ? res.titleAr : res.titleEn}
+                        </span>
+                        <span
+                          className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                          style={{
+                            backgroundColor: 'var(--bg-app)',
+                            color: 'var(--accent)',
+                          }}
+                        >
+                          {tabLabel}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => setSettingsOpen(false)}
-            className="flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs transition-colors hover:opacity-80"
+            className="flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-xs transition-colors hover:opacity-80"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               borderColor: 'var(--border)',
@@ -337,11 +460,14 @@ export function SettingsModal() {
           </nav>
 
           {/* Content */}
-          <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          <div ref={contentScrollRef} className="flex-1 space-y-4 overflow-y-auto p-5">
             {/* 1. GENERAL */}
             {activeTab === 'general' && (
               <>
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
                 <SectionCard
+                  sectionId="general-language"
+                  highlighted={highlightedSection === 'general-language'}
                   title={t('settingLanguage')}
                   subtitle={t('settingLanguageDesc')}
                 >
@@ -377,6 +503,8 @@ export function SettingsModal() {
                 </SectionCard>
 
                 <SectionCard
+                  sectionId="general-mode"
+                  highlighted={highlightedSection === 'general-mode'}
                   title={t('settingDisplayMode')}
                   subtitle={t('settingDisplayModeDesc')}
                 >
@@ -398,7 +526,13 @@ export function SettingsModal() {
                   </div>
                 </SectionCard>
 
-                <SectionCard title={t('settingPanels')}>
+                </div>
+
+                <SectionCard
+                  sectionId="general-panels"
+                  highlighted={highlightedSection === 'general-panels'}
+                  title={t('settingPanels')}
+                >
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <ToggleRow
                       label={t('panelFileTree')}
@@ -447,13 +581,105 @@ export function SettingsModal() {
                     />
                   </div>
                 </SectionCard>
+
+                <SectionCard
+                  sectionId="general-background"
+                  highlighted={highlightedSection === 'general-background'}
+                  title={t('settingBackgroundTitle')}
+                  subtitle={t('settingBackgroundDesc')}
+                  accentTitle
+                >
+                  <div className="space-y-2">
+                    <ToggleRow
+                      label={t('settingBackgroundEnabled')}
+                      description={t('settingBackgroundEnabledDesc')}
+                      checked={Boolean(settings.backgroundMonitoring?.enabled)}
+                      onChange={(val) =>
+                        void updateSettings({
+                          backgroundMonitoring: {
+                            ...(settings.backgroundMonitoring ?? {
+                              enabled: false,
+                              launchAtStartup: false,
+                              notificationsEnabled: true,
+                            }),
+                            enabled: val,
+                          },
+                        })
+                      }
+                    />
+                    <ToggleRow
+                      label={t('settingBackgroundStartup')}
+                      description={t('settingBackgroundStartupDesc')}
+                      checked={Boolean(settings.backgroundMonitoring?.launchAtStartup)}
+                      onChange={(val) =>
+                        void updateSettings({
+                          backgroundMonitoring: {
+                            ...(settings.backgroundMonitoring ?? {
+                              enabled: false,
+                              launchAtStartup: false,
+                              notificationsEnabled: true,
+                            }),
+                            launchAtStartup: val,
+                          },
+                        })
+                      }
+                    />
+                    <ToggleRow
+                      label={t('settingBackgroundNotify')}
+                      description={t('settingBackgroundNotifyDesc')}
+                      checked={settings.backgroundMonitoring?.notificationsEnabled ?? true}
+                      onChange={(val) =>
+                        void updateSettings({
+                          backgroundMonitoring: {
+                            ...(settings.backgroundMonitoring ?? {
+                              enabled: false,
+                              launchAtStartup: false,
+                              notificationsEnabled: true,
+                            }),
+                            notificationsEnabled: val,
+                          },
+                        })
+                      }
+                    />
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void (async () => {
+                            if (typeof window === 'undefined' || !window.showcode?.testBackgroundNotification) return;
+                            const res = await window.showcode.testBackgroundNotification();
+                            setNotifTestMsg(res.message);
+                          })();
+                        }}
+                        className="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors hover:opacity-90"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--accent)',
+                          color: 'var(--accent)',
+                        }}
+                      >
+                        {t('settingBackgroundTestBtn')}
+                      </button>
+                      {notifTestMsg && (
+                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          {notifTestMsg}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </SectionCard>
               </>
             )}
 
             {/* 2. AGENTS & DOCKING */}
             {activeTab === 'agents' && (
               <>
-                <SectionCard title={t('settingConnectionMode')} accentTitle>
+                <SectionCard
+                  sectionId="agents-connection"
+                  highlighted={highlightedSection === 'agents-connection'}
+                  title={t('settingConnectionMode')}
+                  accentTitle
+                >
                   <div className="space-y-2">
                     {connectionOptions.map((opt) => (
                       <OptionButton
@@ -620,7 +846,12 @@ export function SettingsModal() {
                 </SectionCard>
 
                 {/* VS Code Live Bridge Installer & Typing Mode */}
-                <SectionCard title={t('vscodeBridgeTitle')} accentTitle>
+                <SectionCard
+                  sectionId="agents-vscode"
+                  highlighted={highlightedSection === 'agents-vscode'}
+                  title={t('vscodeBridgeTitle')}
+                  accentTitle
+                >
                   <div
                     className="flex items-center justify-between gap-3 rounded-lg border p-2.5"
                     style={{
@@ -772,7 +1003,11 @@ export function SettingsModal() {
                   </div>
                 </SectionCard>
 
-                <SectionCard title={t('settingFsFilterMode')}>
+                <SectionCard
+                  sectionId="agents-fs"
+                  highlighted={highlightedSection === 'agents-fs'}
+                  title={t('settingFsFilterMode')}
+                >
                   <div className="space-y-2">
                     {(
                       [
@@ -804,7 +1039,12 @@ export function SettingsModal() {
                   </div>
                 </SectionCard>
 
-                <SectionCard title={t('settingAgentDockSection')} accentTitle>
+                <SectionCard
+                  sectionId="agents-dock"
+                  highlighted={highlightedSection === 'agents-dock'}
+                  title={t('settingAgentDockSection')}
+                  accentTitle
+                >
                   <ToggleRow
                     label={t('settingAgentDockOpenDefault')}
                     description={t('settingAgentDockOpenDefaultDesc')}
@@ -916,7 +1156,11 @@ export function SettingsModal() {
                   </div>
                 </SectionCard>
 
-                <SectionCard title={t('settingCliChatPosition')}>
+                <SectionCard
+                  sectionId="agents-cli"
+                  highlighted={highlightedSection === 'agents-cli'}
+                  title={t('settingCliChatPosition')}
+                >
                   <div className="grid grid-cols-3 gap-2">
                     {(
                       [
@@ -940,7 +1184,12 @@ export function SettingsModal() {
             {/* 3. SESSIONS & REVIEW */}
             {activeTab === 'sessions' && (
               <>
-                <SectionCard title={t('sectionSessionArchive')} accentTitle>
+                <SectionCard
+                  sectionId="sessions-archive"
+                  highlighted={highlightedSection === 'sessions-archive'}
+                  title={t('sectionSessionArchive')}
+                  accentTitle
+                >
                   <div>
                     <div className="mb-1.5 text-xs font-semibold">{t('settingFolderOpenSession')}</div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -965,6 +1214,36 @@ export function SettingsModal() {
                           desc={opt.desc}
                           onClick={() =>
                             void updateSettings({ folderOpenSessionBehavior: opt.id })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1.5 text-xs font-semibold">{t('settingSessionRevealMode')}</div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {(
+                        [
+                          {
+                            id: 'progressive',
+                            title: t('sessionRevealProgressive'),
+                            desc: t('sessionRevealProgressiveDesc'),
+                          },
+                          {
+                            id: 'instant',
+                            title: t('sessionRevealInstant'),
+                            desc: t('sessionRevealInstantDesc'),
+                          },
+                        ] as { id: SessionLoadRevealMode; title: string; desc: string }[]
+                      ).map((opt) => (
+                        <OptionButton
+                          key={opt.id}
+                          active={(settings.sessionLoadRevealMode ?? 'progressive') === opt.id}
+                          title={opt.title}
+                          desc={opt.desc}
+                          onClick={() =>
+                            void updateSettings({ sessionLoadRevealMode: opt.id })
                           }
                         />
                       ))}
@@ -1120,9 +1399,15 @@ export function SettingsModal() {
                       ))}
                     </div>
                   </div>
+
                 </SectionCard>
 
-                <SectionCard title={t('localSessionsSectionTitle')} accentTitle>
+                <SectionCard
+                  sectionId="sessions-local"
+                  highlighted={highlightedSection === 'sessions-local'}
+                  title={t('localSessionsSectionTitle')}
+                  accentTitle
+                >
                   <ToggleRow
                     label={t('localSessionsEnableLabel')}
                     description={t('localSessionsEnableDesc')}
@@ -1264,7 +1549,11 @@ export function SettingsModal() {
                   </div>
                 </SectionCard>
 
-                <SectionCard title={t('sectionReviewInspection')}>
+                <SectionCard
+                  sectionId="sessions-review"
+                  highlighted={highlightedSection === 'sessions-review'}
+                  title={t('sectionReviewInspection')}
+                >
                   <div>
                     <div className="mb-1.5 text-xs font-semibold">{t('settingTimelineDetailView')}</div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1301,6 +1590,103 @@ export function SettingsModal() {
                     checked={settings.xrayHoverEnabled}
                     onChange={(val) => void updateSettings({ xrayHoverEnabled: val })}
                   />
+
+                  <div>
+                    <div className="mb-1 text-xs font-semibold">{t('settingReasoningFlowPos')}</div>
+                    <p className="mb-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {t('settingReasoningFlowPosDesc')}
+                    </p>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                      {(
+                        [
+                          { id: 'fullscreen', title: t('reasoningFlowPosFullscreen') },
+                          { id: 'side', title: t('reasoningFlowPosSide') },
+                          { id: 'bottom', title: t('reasoningFlowPosBottom') },
+                          { id: 'floating', title: t('reasoningFlowPosFloating') },
+                        ] as { id: ReasoningFlowPosition; title: string }[]
+                      ).map((opt) => (
+                        <OptionButton
+                          key={opt.id}
+                          active={(settings.reasoningFlowPosition ?? 'fullscreen') === opt.id}
+                          title={opt.title}
+                          desc=""
+                          onClick={() =>
+                            void updateSettings({ reasoningFlowPosition: opt.id })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <ToggleRow
+                    label={t('settingReasoningFlowToolbarBtn')}
+                    description={t('settingReasoningFlowToolbarBtnDesc')}
+                    checked={settings.reasoningFlowToolbarButton ?? true}
+                    onChange={(val) =>
+                      void updateSettings({ reasoningFlowToolbarButton: val })
+                    }
+                  />
+                </SectionCard>
+
+                <SectionCard
+                  sectionId="sessions-presence"
+                  highlighted={highlightedSection === 'sessions-presence'}
+                  title={t('settingsGroupAgentPresence')}
+                  accentTitle
+                >
+                  <ToggleRow
+                    label={t('settingAgentPresence')}
+                    description={t('settingAgentPresenceDesc')}
+                    checked={settings.agentPresence?.enabled ?? false}
+                    onChange={(val) =>
+                      void updateSettings({
+                        agentPresence: {
+                          ...(settings.agentPresence ?? DEFAULT_SETTINGS.agentPresence),
+                          enabled: val,
+                        },
+                      })
+                    }
+                  />
+
+                  <div>
+                    <div className="mb-1 text-xs font-semibold">{t('settingAgentPresenceStyle')}</div>
+                    <p className="mb-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {t('settingAgentPresenceStyleDesc')}
+                    </p>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {(
+                        [
+                          {
+                            id: 'robot-swarm',
+                            title: t('agentPresenceStyleRobotSwarm'),
+                            desc: t('agentPresenceStyleRobotSwarmDesc'),
+                          },
+                          {
+                            id: 'agent-companion',
+                            title: t('agentPresenceStyleCompanion'),
+                            desc: t('agentPresenceStyleCompanionDesc'),
+                          },
+                        ] as { id: AgentPresenceStyle; title: string; desc: string }[]
+                      ).map((opt) => (
+                        <OptionButton
+                          key={opt.id}
+                          active={
+                            (settings.agentPresence?.style ?? 'robot-swarm') === opt.id
+                          }
+                          title={opt.title}
+                          desc={opt.desc}
+                          onClick={() =>
+                            void updateSettings({
+                              agentPresence: {
+                                ...(settings.agentPresence ?? DEFAULT_SETTINGS.agentPresence),
+                                style: opt.id,
+                              },
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
                 </SectionCard>
               </>
             )}
@@ -1308,7 +1694,11 @@ export function SettingsModal() {
             {/* 4. APPEARANCE & HACKER */}
             {activeTab === 'appearance' && (
               <>
-                <SectionCard title={t('settingTheme')}>
+                <SectionCard
+                  sectionId="appearance-theme"
+                  highlighted={highlightedSection === 'appearance-theme'}
+                  title={t('settingTheme')}
+                >
                   <div className="grid grid-cols-2 gap-2">
                     {THEME_LIST.map((theme) => {
                       const active = settings.theme === theme.id;
@@ -1360,7 +1750,11 @@ export function SettingsModal() {
                   </div>
                 </SectionCard>
 
-                <SectionCard title={t('sectionTypography')}>
+                <SectionCard
+                  sectionId="appearance-typography"
+                  highlighted={highlightedSection === 'appearance-typography'}
+                  title={t('sectionTypography')}
+                >
                   <div>
                     <div className="mb-1.5 text-xs font-semibold">{t('settingFontFamily')}</div>
                     <div className="flex flex-wrap gap-2">
@@ -1413,8 +1807,18 @@ export function SettingsModal() {
                     onChange={(val) => void updateSettings({ fontLigatures: val })}
                   />
                 </SectionCard>
+              </>
+            )}
 
-                <SectionCard title={t('settingHackerSection')} accentTitle>
+            {/* 4b. DEDICATED HACKER MODE TAB */}
+            {activeTab === 'hacker' && (
+              <>
+                <SectionCard
+                  sectionId="appearance-hacker"
+                  highlighted={highlightedSection === 'appearance-hacker'}
+                  title={t('settingHackerSection')}
+                  accentTitle
+                >
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <ToggleRow
                       label={t('settingHackerEnabled')}
@@ -1465,6 +1869,346 @@ export function SettingsModal() {
                       onChange={(val) => void updateSettings({ hackerCascade: val })}
                     />
                   </div>
+
+                  {/* Hacker Layout Mode: Orbital Swarm vs Cinema Stream */}
+                  <div className="mt-3 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                    <div className="mb-1 text-xs font-semibold">{t('hackerLayoutLabel')}</div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {(
+                        [
+                          { id: 'orbital', title: t('hackerLayoutOrbital'), desc: t('settingOrbitalOverflowDesc') },
+                          { id: 'cinema-stream', title: t('hackerLayoutCinema'), desc: t('settingCinemaFlowDesc') },
+                        ] as { id: HackerLayoutMode; title: string; desc: string }[]
+                      ).map((opt) => (
+                        <OptionButton
+                          key={opt.id}
+                          active={(settings.hackerMode.layoutMode ?? 'orbital') === opt.id}
+                          title={opt.title}
+                          desc={opt.desc}
+                          onClick={() =>
+                            void updateSettings({
+                              hackerMode: { ...settings.hackerMode, layoutMode: opt.id },
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Cinema Stream Style, Theme Sync, Scroll Speed & Framing */}
+                  <div className="mt-3 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                    <div className="mb-1 text-xs font-semibold">{t('settingCinemaFlowLabel')}</div>
+                    <p className="mb-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {t('settingCinemaFlowDesc')}
+                    </p>
+
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      {(
+                        [
+                          { id: 'world-grid', title: t('cinemaStyleWorldGrid'), desc: '' },
+                          { id: 'path-flood', title: t('cinemaStylePathFlood'), desc: '' },
+                          { id: 'multi-wall', title: t('cinemaStyleMultiWall'), desc: '' },
+                          { id: 'vuln-matrix', title: t('cinemaStyleVulnMatrix'), desc: '' },
+                        ] as { id: CinemaViewStyle; title: string; desc: string }[]
+                      ).map((opt) => (
+                        <OptionButton
+                          key={opt.id}
+                          active={(settings.hackerMode.cinemaViewStyle ?? 'world-grid') === opt.id}
+                          title={opt.title}
+                          desc={opt.desc}
+                          onClick={() =>
+                            void updateSettings({
+                              hackerMode: { ...settings.hackerMode, cinemaViewStyle: opt.id },
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+
+                    <div className="mt-2">
+                      <ToggleRow
+                        label={t('cinemaSyncThemeLabel')}
+                        description={t('cinemaSyncThemeDesc')}
+                        checked={settings.hackerMode.cinemaSyncTheme ?? true}
+                        onChange={(checked) =>
+                          void updateSettings({
+                            hackerMode: { ...settings.hackerMode, cinemaSyncTheme: checked },
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div
+                      className="mt-2 rounded-xl border px-3 py-2"
+                      style={{
+                        backgroundColor: 'var(--bg-app)',
+                        borderColor: 'var(--border)',
+                      }}
+                    >
+                      <div className="mb-1.5 flex items-center justify-between text-xs font-semibold">
+                        <span>{t('cinemaScrollSpeedLabel')}</span>
+                        <span
+                          className="font-mono tabular-nums"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          {Math.max(0.2, Math.min(8, settings.hackerMode.cinemaScrollSpeed ?? 1)).toFixed(1)}x
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.2}
+                        max={8}
+                        step={0.2}
+                        value={Math.max(0.2, Math.min(8, settings.hackerMode.cinemaScrollSpeed ?? 1))}
+                        aria-label={t('cinemaScrollSpeedLabel')}
+                        onChange={(e) => {
+                          const nextSpeed = Number(e.target.value);
+                          if (!Number.isFinite(nextSpeed)) return;
+                          void updateSettings({
+                            hackerMode: {
+                              ...settings.hackerMode,
+                              cinemaScrollSpeed: Math.max(0.2, Math.min(8, Number(nextSpeed.toFixed(1)))),
+                            },
+                          });
+                        }}
+                        className="h-1.5 w-full cursor-pointer"
+                        style={{ accentColor: 'var(--accent)' }}
+                      />
+                    </div>
+
+                    <div
+                      className="mt-2 rounded-xl border px-3 py-2"
+                      style={{
+                        backgroundColor: 'var(--bg-app)',
+                        borderColor: 'var(--border)',
+                      }}
+                    >
+                      <div className="mb-1.5 flex items-center justify-between text-xs font-semibold">
+                        <span>{t('cinemaAgentSpeedLabel')}</span>
+                        <span
+                          className="font-mono tabular-nums"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          {Math.max(0.2, Math.min(4, settings.hackerMode.cinemaAgentSpeed ?? 1)).toFixed(1)}x
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.2}
+                        max={4}
+                        step={0.2}
+                        value={Math.max(0.2, Math.min(4, settings.hackerMode.cinemaAgentSpeed ?? 1))}
+                        aria-label={t('cinemaAgentSpeedLabel')}
+                        onChange={(e) => {
+                          const nextSpeed = Number(e.target.value);
+                          if (!Number.isFinite(nextSpeed)) return;
+                          void updateSettings({
+                            hackerMode: {
+                              ...settings.hackerMode,
+                              cinemaAgentSpeed: Math.max(0.2, Math.min(4, Number(nextSpeed.toFixed(1)))),
+                            },
+                          });
+                        }}
+                        className="h-1.5 w-full cursor-pointer"
+                        style={{ accentColor: 'var(--accent)' }}
+                      />
+                    </div>
+
+                    <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <div className="mb-1 text-[11px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                          {t('cinemaPathFloodTiltLabel')}
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <OptionButton
+                            active={(settings.hackerMode.pathFloodTilt ?? true) === true}
+                            title={t('cinemaPathFloodTiltTilted')}
+                            desc=""
+                            onClick={() =>
+                              void updateSettings({
+                                hackerMode: { ...settings.hackerMode, pathFloodTilt: true },
+                              })
+                            }
+                          />
+                          <OptionButton
+                            active={(settings.hackerMode.pathFloodTilt ?? true) === false}
+                            title={t('cinemaPathFloodTiltFlat')}
+                            desc=""
+                            onClick={() =>
+                              void updateSettings({
+                                hackerMode: { ...settings.hackerMode, pathFloodTilt: false },
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="mb-1 text-[11px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                          {t('cinemaMultiWallViewLabel')}
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <OptionButton
+                            active={(settings.hackerMode.multiWallPerspective ?? true) === true}
+                            title={t('cinemaMultiWall3d')}
+                            desc=""
+                            onClick={() =>
+                              void updateSettings({
+                                hackerMode: { ...settings.hackerMode, multiWallPerspective: true },
+                              })
+                            }
+                          />
+                          <OptionButton
+                            active={(settings.hackerMode.multiWallPerspective ?? true) === false}
+                            title={t('cinemaMultiWallFlat')}
+                            desc=""
+                            onClick={() =>
+                              void updateSettings({
+                                hackerMode: { ...settings.hackerMode, multiWallPerspective: false },
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {(
+                        [
+                          { id: 'columns', title: t('cinemaFlowColumns'), desc: t('cinemaFlowColumnsDesc') },
+                          { id: 'horizontal-wall', title: t('cinemaFlowHorizontal'), desc: t('cinemaFlowHorizontalDesc') },
+                        ] as { id: CinemaFlowMode; title: string; desc: string }[]
+                      ).map((opt) => (
+                        <OptionButton
+                          key={opt.id}
+                          active={(settings.hackerMode.cinemaFlowMode ?? 'columns') === opt.id}
+                          title={opt.title}
+                          desc={opt.desc}
+                          onClick={() =>
+                            void updateSettings({
+                              hackerMode: { ...settings.hackerMode, cinemaFlowMode: opt.id },
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+
+                    <div className="mt-2">
+                      <div className="mb-1 text-[11px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                        {t('cinemaActiveModeLabel')}
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {(
+                          [
+                            {
+                              id: 'pin-top',
+                              title: t('cinemaActiveModePinTop'),
+                              desc: t('cinemaActiveModePinTopDesc'),
+                            },
+                            {
+                              id: 'cycle-priority',
+                              title: t('cinemaActiveModeCycle'),
+                              desc: t('cinemaActiveModeCycleDesc'),
+                            },
+                          ] as { id: CinemaActiveMode; title: string; desc: string }[]
+                        ).map((opt) => (
+                          <OptionButton
+                            key={opt.id}
+                            active={(settings.hackerMode.cinemaActiveMode ?? 'pin-top') === opt.id}
+                            title={opt.title}
+                            desc={opt.desc}
+                            onClick={() =>
+                              void updateSettings({
+                                hackerMode: { ...settings.hackerMode, cinemaActiveMode: opt.id },
+                              })
+                            }
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                    <div className="mb-1 text-xs font-semibold">{t('settingHackerIntensity')}</div>
+                    <p className="mb-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {t('settingHackerIntensityDesc')}
+                    </p>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      {(
+                        [
+                          { id: 'light', title: t('hackerIntensityLight'), desc: t('hackerIntensityLightDesc') },
+                          { id: 'medium', title: t('hackerIntensityMedium'), desc: t('hackerIntensityMediumDesc') },
+                          { id: 'cinema', title: t('hackerIntensityCinema'), desc: t('hackerIntensityCinemaDesc') },
+                        ] as { id: HackerIntensity; title: string; desc: string }[]
+                      ).map((opt) => (
+                        <OptionButton
+                          key={opt.id}
+                          active={(settings.hackerMode.intensity ?? 'medium') === opt.id}
+                          title={opt.title}
+                          desc={opt.desc}
+                          onClick={() =>
+                            void updateSettings({
+                              hackerMode: { ...settings.hackerMode, intensity: opt.id },
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="mt-3 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                    <div className="mb-1 text-xs font-semibold">{t('settingHackerRainMode')}</div>
+                    <p className="mb-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {t('settingHackerRainModeDesc')}
+                    </p>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {(
+                        [
+                          { id: 'side-panel', title: t('hackerRainModeSidePanel'), desc: t('hackerRainModeSidePanelDesc') },
+                          { id: 'background', title: t('hackerRainModeBackground'), desc: t('hackerRainModeBackgroundDesc') },
+                        ] as { id: HackerRainMode; title: string; desc: string }[]
+                      ).map((opt) => (
+                        <OptionButton
+                          key={opt.id}
+                          active={(settings.hackerMode.rainMode ?? 'side-panel') === opt.id}
+                          title={opt.title}
+                          desc={opt.desc}
+                          onClick={() =>
+                            void updateSettings({
+                              hackerMode: { ...settings.hackerMode, rainMode: opt.id },
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="mt-3 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+                    <div className="mb-1 text-xs font-semibold">{t('settingOrbitalOverflow')}</div>
+                    <p className="mb-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {t('settingOrbitalOverflowDesc')}
+                    </p>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {(
+                        [
+                          { id: 'replace-oldest', title: t('orbitalOverflowReplaceOldest'), desc: t('orbitalOverflowReplaceOldestDesc') },
+                          { id: 'zoom-canvas', title: t('orbitalOverflowZoomCanvas'), desc: t('orbitalOverflowZoomCanvasDesc') },
+                        ] as { id: OrbitalOverflowMode; title: string; desc: string }[]
+                      ).map((opt) => (
+                        <OptionButton
+                          key={opt.id}
+                          active={(settings.hackerMode.orbitalOverflowMode ?? 'replace-oldest') === opt.id}
+                          title={opt.title}
+                          desc={opt.desc}
+                          onClick={() =>
+                            void updateSettings({
+                              hackerMode: { ...settings.hackerMode, orbitalOverflowMode: opt.id },
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
                 </SectionCard>
               </>
             )}
@@ -1472,136 +2216,163 @@ export function SettingsModal() {
             {/* 5. TYPING & TERMINAL GRID */}
             {activeTab === 'typing' && (
               <>
-                <SectionCard title={t('sectionAnimationPlayback')} accentTitle>
-                  <div>
-                    <div className="mb-2 text-xs font-semibold">{t('settingAnimationSpeed')}</div>
-                    <div className="flex flex-wrap gap-2">
-                      {speeds.map((spd) => (
-                        <button
-                          key={spd}
-                          type="button"
-                          onClick={() => void updateSettings({ animationSpeed: spd })}
-                          className="rounded-lg border px-3 py-1 text-xs font-semibold"
-                          style={{
-                            backgroundColor:
-                              settings.animationSpeed === spd
-                                ? 'var(--accent)'
-                                : 'var(--bg-surface)',
-                            borderColor:
-                              settings.animationSpeed === spd
-                                ? 'var(--accent)'
-                                : 'var(--border)',
-                            color:
-                              settings.animationSpeed === spd
-                                ? '#ffffff'
-                                : 'var(--text-primary)',
-                          }}
-                        >
-                          {spd === 0 ? t('speedInstant') : `${spd}x`}
-                        </button>
-                      ))}
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                  <SectionCard
+                    sectionId="typing-speed"
+                    highlighted={highlightedSection === 'typing-speed'}
+                    title={t('settingsGroupSpeedStrategy')}
+                    accentTitle
+                  >
+                    <div>
+                      <div className="mb-2 text-xs font-semibold">{t('settingAnimationSpeed')}</div>
+                      <div className="flex flex-wrap gap-2">
+                        {speeds.map((spd) => (
+                          <button
+                            key={spd}
+                            type="button"
+                            onClick={() => void updateSettings({ animationSpeed: spd })}
+                            className="rounded-lg border px-3 py-1 text-xs font-semibold"
+                            style={{
+                              backgroundColor:
+                                settings.animationSpeed === spd
+                                  ? 'var(--accent)'
+                                  : 'var(--bg-surface)',
+                              borderColor:
+                                settings.animationSpeed === spd
+                                  ? 'var(--accent)'
+                                  : 'var(--border)',
+                              color:
+                                settings.animationSpeed === spd
+                                  ? '#ffffff'
+                                  : 'var(--text-primary)',
+                            }}
+                          >
+                            {spd === 0 ? t('speedInstant') : `${spd}x`}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  </div>
 
-                  <div>
-                    <div className="mb-1.5 text-xs font-semibold">{t('settingSpeedStrategy')}</div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {speedStrategyOptions.map((opt) => (
-                        <OptionButton
-                          key={opt.id}
-                          active={settings.speedStrategy === opt.id}
-                          title={opt.title}
-                          desc={opt.desc}
-                          onClick={() => void updateSettings({ speedStrategy: opt.id })}
-                        />
-                      ))}
+                    <div>
+                      <div className="mb-1.5 text-xs font-semibold">{t('settingSpeedStrategy')}</div>
+                      <div className="grid grid-cols-1 gap-2">
+                        {speedStrategyOptions.map((opt) => (
+                          <OptionButton
+                            key={opt.id}
+                            active={settings.speedStrategy === opt.id}
+                            title={opt.title}
+                            desc={opt.desc}
+                            onClick={() => void updateSettings({ speedStrategy: opt.id })}
+                          />
+                        ))}
+                      </div>
                     </div>
-                  </div>
+                  </SectionCard>
 
-                  <div>
-                    <div className="mb-1.5 text-xs font-semibold">{t('settingFileOpenAnim')}</div>
-                    <div className="space-y-2">
-                      {fileOpenOptions.map((opt) => (
-                        <OptionButton
-                          key={opt.id}
-                          active={settings.fileOpenAnimation === opt.id}
-                          title={opt.title}
-                          desc={opt.desc}
-                          onClick={() => void updateSettings({ fileOpenAnimation: opt.id })}
-                        />
-                      ))}
+                  <SectionCard
+                    sectionId="typing-parallel"
+                    highlighted={highlightedSection === 'typing-parallel'}
+                    title={t('settingsGroupParallelActivity')}
+                  >
+                    <div>
+                      <div className="mb-1.5 text-xs font-semibold">{t('settingParallelMode')}</div>
+                      <div className="space-y-2">
+                        {parallelOptions.map((opt) => (
+                          <OptionButton
+                            key={opt.id}
+                            active={settings.parallelMode === opt.id}
+                            title={opt.title}
+                            desc={opt.desc}
+                            onClick={() => void updateSettings({ parallelMode: opt.id })}
+                          />
+                        ))}
+                      </div>
                     </div>
-                  </div>
 
-                  <div>
-                    <div className="mb-1.5 text-xs font-semibold">{t('settingEditReplaceStyle')}</div>
-                    <div className="space-y-2">
-                      {editReplaceOptions.map((opt) => (
-                        <OptionButton
-                          key={opt.id}
-                          active={settings.editReplaceStyle === opt.id}
-                          title={opt.title}
-                          desc={opt.desc}
-                          onClick={() => void updateSettings({ editReplaceStyle: opt.id })}
+                    <div className="border-t pt-3 space-y-2.5" style={{ borderColor: 'var(--border)' }}>
+                      <div className="text-[11px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                        {t('sectionTabsTiming')}
+                      </div>
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs font-semibold">
+                          {t('settingReadClose')}: {settings.readTabCloseSeconds}s
+                        </span>
+                        <input
+                          type="range"
+                          min={2}
+                          max={30}
+                          value={settings.readTabCloseSeconds}
+                          onChange={(e) =>
+                            void updateSettings({
+                              readTabCloseSeconds: Number(e.target.value),
+                            })
+                          }
+                          className="w-32 accent-[var(--accent)]"
                         />
-                      ))}
+                      </div>
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs font-semibold">
+                          {t('settingMaxEditTabs')}: {settings.maxEditTabs}
+                        </span>
+                        <input
+                          type="range"
+                          min={3}
+                          max={12}
+                          value={settings.maxEditTabs}
+                          onChange={(e) =>
+                            void updateSettings({ maxEditTabs: Number(e.target.value) })
+                          }
+                          className="w-32 accent-[var(--accent)]"
+                        />
+                      </div>
                     </div>
-                  </div>
+                  </SectionCard>
+                </div>
 
-                  <div>
-                    <div className="mb-1.5 text-xs font-semibold">{t('settingParallelMode')}</div>
-                    <div className="space-y-2">
-                      {parallelOptions.map((opt) => (
-                        <OptionButton
-                          key={opt.id}
-                          active={settings.parallelMode === opt.id}
-                          title={opt.title}
-                          desc={opt.desc}
-                          onClick={() => void updateSettings({ parallelMode: opt.id })}
-                        />
-                      ))}
+                <SectionCard
+                  sectionId="typing-style"
+                  highlighted={highlightedSection === 'typing-style'}
+                  title={t('settingsGroupFileEditStyle')}
+                >
+                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    <div>
+                      <div className="mb-1.5 text-xs font-semibold">{t('settingFileOpenAnim')}</div>
+                      <div className="space-y-2">
+                        {fileOpenOptions.map((opt) => (
+                          <OptionButton
+                            key={opt.id}
+                            active={settings.fileOpenAnimation === opt.id}
+                            title={opt.title}
+                            desc={opt.desc}
+                            onClick={() => void updateSettings({ fileOpenAnimation: opt.id })}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1.5 text-xs font-semibold">{t('settingEditReplaceStyle')}</div>
+                      <div className="space-y-2">
+                        {editReplaceOptions.map((opt) => (
+                          <OptionButton
+                            key={opt.id}
+                            active={settings.editReplaceStyle === opt.id}
+                            title={opt.title}
+                            desc={opt.desc}
+                            onClick={() => void updateSettings({ editReplaceStyle: opt.id })}
+                          />
+                        ))}
+                      </div>
                     </div>
                   </div>
                 </SectionCard>
 
-                <SectionCard title={t('sectionTabsTiming')}>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-xs font-semibold">
-                        {t('settingReadClose')}: {settings.readTabCloseSeconds}s
-                      </span>
-                      <input
-                        type="range"
-                        min={2}
-                        max={30}
-                        value={settings.readTabCloseSeconds}
-                        onChange={(e) =>
-                          void updateSettings({
-                            readTabCloseSeconds: Number(e.target.value),
-                          })
-                        }
-                        className="w-32 accent-[var(--accent)]"
-                      />
-                    </div>
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-xs font-semibold">
-                        {t('settingMaxEditTabs')}: {settings.maxEditTabs}
-                      </span>
-                      <input
-                        type="range"
-                        min={3}
-                        max={12}
-                        value={settings.maxEditTabs}
-                        onChange={(e) =>
-                          void updateSettings({ maxEditTabs: Number(e.target.value) })
-                        }
-                        className="w-32 accent-[var(--accent)]"
-                      />
-                    </div>
-                  </div>
-                </SectionCard>
-
-                <SectionCard title={t('settingTerminalGridSection')} accentTitle>
+                <SectionCard
+                  sectionId="typing-grid"
+                  highlighted={highlightedSection === 'typing-grid'}
+                  title={t('settingTerminalGridSection')}
+                  accentTitle
+                >
                   <div>
                     <div className="mb-1.5 text-xs font-semibold">{t('gridOverflowLabel')}</div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1828,6 +2599,41 @@ export function SettingsModal() {
                       </div>
                     </div>
                   </div>
+
+                  <div>
+                    <div className="mb-1.5 text-xs font-semibold">{t('gridAnimBudgetLabel')}</div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {(
+                        [
+                          {
+                            id: 'smooth-6',
+                            title: t('gridAnimBudgetSmooth'),
+                            desc: t('gridAnimBudgetSmoothDesc'),
+                          },
+                          {
+                            id: 'unlimited',
+                            title: t('gridAnimBudgetUnlimited'),
+                            desc: t('gridAnimBudgetUnlimitedDesc'),
+                          },
+                        ] as { id: GridAnimationBudget; title: string; desc: string }[]
+                      ).map((opt) => (
+                        <OptionButton
+                          key={opt.id}
+                          active={(settings.terminalGrid.animationBudget ?? 'smooth-6') === opt.id}
+                          title={opt.title}
+                          desc={opt.desc}
+                          onClick={() =>
+                            void updateSettings({
+                              terminalGrid: {
+                                ...settings.terminalGrid,
+                                animationBudget: opt.id,
+                              },
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
                 </SectionCard>
               </>
             )}
@@ -1835,7 +2641,12 @@ export function SettingsModal() {
             {/* 6. STUDIO & AUDIO */}
             {activeTab === 'studio' && (
               <>
-                <SectionCard title={t('tabStudio')} accentTitle>
+                <SectionCard
+                  sectionId="studio-main"
+                  highlighted={highlightedSection === 'studio-main'}
+                  title={t('tabStudio')}
+                  accentTitle
+                >
                   <ToggleRow
                     label={t('settingPrivacyMask')}
                     description={t('settingPrivacyMaskDesc')}
@@ -1905,6 +2716,7 @@ export function SettingsModal() {
                       ))}
                     </div>
                   </div>
+
                 </SectionCard>
 
                 <SectionCard
@@ -1966,6 +2778,8 @@ export function SettingsModal() {
             {activeTab === 'codeGuard' && (
               <>
                 <SectionCard
+                  sectionId="guard-main"
+                  highlighted={highlightedSection === 'guard-main'}
                   title={t('cgSectionCore')}
                   rightSlot={<ShieldCheck className="h-4 w-4" style={{ color: 'var(--accent)' }} />}
                 >
@@ -1987,6 +2801,28 @@ export function SettingsModal() {
                     onChange={(liveScanEnabled) =>
                       void updateSettings({
                         codeGuard: { ...settings.codeGuard, liveScanEnabled },
+                      })
+                    }
+                  />
+
+                  <ToggleRow
+                    label={t('cgAutoScanOnOpenLabel')}
+                    description={t('cgAutoScanOnOpenDesc')}
+                    checked={settings.codeGuard?.autoScanOnOpen ?? true}
+                    onChange={(autoScanOnOpen) =>
+                      void updateSettings({
+                        codeGuard: { ...settings.codeGuard, autoScanOnOpen },
+                      })
+                    }
+                  />
+
+                  <ToggleRow
+                    label={t('cgRespectGitignoreLabel')}
+                    description={t('cgRespectGitignoreDesc')}
+                    checked={settings.codeGuard?.respectGitignore ?? true}
+                    onChange={(respectGitignore) =>
+                      void updateSettings({
+                        codeGuard: { ...settings.codeGuard, respectGitignore },
                       })
                     }
                   />
@@ -2060,9 +2896,14 @@ export function SettingsModal() {
                       ))}
                     </div>
                   </div>
+
                 </SectionCard>
 
-                <SectionCard title={t('cgSectionThresholds')}>
+                <SectionCard
+                  sectionId="guard-thresholds"
+                  highlighted={highlightedSection === 'guard-thresholds'}
+                  title={t('cgSectionThresholds')}
+                >
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     {[
                       {
@@ -2107,6 +2948,13 @@ export function SettingsModal() {
                         min: 3,
                         max: 60,
                       },
+                      {
+                        key: 'maxDuplicateLines' as const,
+                        label: t('cgMaxDuplicateLines'),
+                        val: settings.codeGuard?.maxDuplicateLines ?? 25,
+                        min: 10,
+                        max: 200,
+                      },
                     ].map((item) => (
                       <div
                         key={item.key}
@@ -2145,7 +2993,11 @@ export function SettingsModal() {
                   </div>
                 </SectionCard>
 
-                <SectionCard title={t('cgSectionRules')}>
+                <SectionCard
+                  sectionId="guard-rules"
+                  highlighted={highlightedSection === 'guard-rules'}
+                  title={t('cgSectionRules')}
+                >
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     {(
                       [

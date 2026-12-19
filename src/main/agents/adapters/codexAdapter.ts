@@ -54,11 +54,15 @@ export function findNewestCodexSession(
 export function createCodexAdapter(
   getHelpers: () => ParserHelpers,
   onEvents: (events: ShowCodeEventInput[]) => void,
-  onStatusChange?: (state: AdapterState) => void
+  onStatusChange?: (state: AdapterState) => void,
+  onDirectoryActivity?: () => void,
+  sessionsRoot = join(homedir(), '.codex', 'sessions')
 ): JsonlSessionAdapter {
   return new JsonlSessionAdapter({
     scanIntervalMs: 2000,
-    findNewestFile: () => findNewestCodexSession(),
+    watchRoots: [sessionsRoot],
+    onDirectoryActivity,
+    findNewestFile: () => findNewestCodexSession(sessionsRoot),
     parseLine: (entry) => parseCodexJsonlLine(entry, getHelpers()),
     isTurnStart: isCodexTurnStart,
     onEvents,

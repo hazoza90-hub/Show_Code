@@ -17,6 +17,7 @@ export type GridColumns = 'auto' | 2 | 3 | 4;
 export type GridMaxPanes = 2 | 3 | 4 | 6 | 8;
 export type GridPaneStyle = 'terminal-frame' | 'raw-terminal' | 'monaco-split';
 export type GridTypingConcurrency = 'parallel' | 'sequential';
+export type GridAnimationBudget = 'smooth-6' | 'unlimited';
 export type GridActivePaneFocus = 'auto-scroll' | 'bring-to-top';
 export type FsFilterMode =
   | 'agent-only-when-connected'
@@ -31,7 +32,15 @@ export type AgentDockSide = 'left' | 'right';
 export type AgentSplitRatio = 30 | 35 | 40 | 50;
 export type AgentDockMode = 'gui-split' | 'claude' | 'codex' | 'agy' | 'opencode' | 'hermes';
 export type TimelineDetailView = 'modal' | 'inline';
+export type ReasoningFlowPosition = 'fullscreen' | 'side' | 'bottom' | 'floating';
+export type AgentPresenceStyle = 'robot-swarm' | 'agent-companion';
+
+export interface AgentPresenceSettings {
+  enabled: boolean;
+  style: AgentPresenceStyle;
+}
 export type FolderOpenSessionBehavior = 'auto-load-latest' | 'manual-pick';
+export type SessionLoadRevealMode = 'progressive' | 'instant';
 export type CliChatPosition = 'right' | 'left' | 'bottom';
 export type VscodeTypingMode = 'live' | 'on-pause-or-save';
 export type VscodeSpotlightScope = 'function' | 'line';
@@ -47,6 +56,14 @@ export type CodeGuardRuleId =
   | 'ai-placeholder'
   | 'type-safety-bypass'
   | 'debug-leftover'
+  | 'hallucinated-dependency'
+  | 'react-hooks-violation'
+  | 'broken-local-import'
+  | 'silent-test-skip'
+  | 'missing-cleanup'
+  | 'sql-injection-concat'
+  | 'unsafe-html-injection'
+  | 'duplicate-code-block'
   | 'max-file-lines'
   | 'max-function-lines'
   | 'max-nesting-depth'
@@ -57,10 +74,18 @@ export type CodeGuardRuleId =
   | 'missing-readme'
   | 'missing-lockfile'
   | 'missing-tests'
-  | 'orphan-file';
+  | 'orphan-file'
+  | 'deep-check';
+
+export interface CodeGuardIgnoredEntry {
+  ruleId: CodeGuardRuleId;
+  relativePath: string;
+}
 
 export interface CodeGuardSettings {
   enabled: boolean;
+  autoScanOnOpen: boolean;
+  respectGitignore: boolean;
   liveScanEnabled: boolean;
   liveAlertMode: CodeGuardAlertMode;
   promptLanguage: CodeGuardPromptLanguage;
@@ -71,6 +96,7 @@ export interface CodeGuardSettings {
   maxNestingDepth: number;
   maxParameters: number;
   maxFanOut: number;
+  maxDuplicateLines: number;
   disabledRules: CodeGuardRuleId[];
 }
 
@@ -101,6 +127,7 @@ export interface TerminalGridSettings {
   paneStyle: GridPaneStyle;
   includeTerminalPane: boolean;
   typingConcurrency: GridTypingConcurrency;
+  animationBudget: GridAnimationBudget;
   activePaneFocus: GridActivePaneFocus;
 }
 
@@ -146,12 +173,38 @@ export interface AudioSettings {
 
 export type SessionIsolationMode = 'by-project' | 'by-project-and-agent';
 
+export type HackerIntensity = 'light' | 'medium' | 'cinema';
+export type HackerRainMode = 'side-panel' | 'background';
+export type OrbitalOverflowMode = 'replace-oldest' | 'zoom-canvas';
+export type HackerLayoutMode = 'orbital' | 'cinema-stream';
+export type CinemaViewStyle = 'world-grid' | 'path-flood' | 'multi-wall' | 'vuln-matrix';
+export type CinemaFlowMode = 'columns' | 'horizontal-wall';
+export type CinemaActiveMode = 'pin-top' | 'cycle-priority';
+
 export interface HackerModeSettings {
   enabled: boolean;
   autoSwitchTheme: boolean;
   previousTheme: ThemeId | null;
   matrixScramble: boolean;
   operationsLayout: boolean;
+  intensity: HackerIntensity;
+  rainMode: HackerRainMode;
+  orbitalOverflowMode: OrbitalOverflowMode;
+  layoutMode: HackerLayoutMode;
+  cinemaViewStyle: CinemaViewStyle;
+  cinemaSyncTheme: boolean;
+  cinemaFlowMode: CinemaFlowMode;
+  cinemaActiveMode: CinemaActiveMode;
+  cinemaScrollSpeed: number;
+  cinemaAgentSpeed: number;
+  pathFloodTilt: boolean;
+  multiWallPerspective: boolean;
+}
+
+export interface BackgroundMonitoringSettings {
+  enabled: boolean;
+  launchAtStartup: boolean;
+  notificationsEnabled: boolean;
 }
 
 export interface AppSettings {
@@ -160,6 +213,7 @@ export interface AppSettings {
   hackerScanlines: boolean;
   hackerCascade: boolean;
   hackerMode: HackerModeSettings;
+  backgroundMonitoring: BackgroundMonitoringSettings;
   fontFamily: FontFamily;
   fontSize: number;
   fontLigatures: boolean;
@@ -184,8 +238,12 @@ export interface AppSettings {
   sessionGroupBy: SessionGroupBy;
   agentDock: AgentDockSettings;
   timelineDetailView: TimelineDetailView;
+  reasoningFlowPosition: ReasoningFlowPosition;
+  reasoningFlowToolbarButton: boolean;
+  agentPresence: AgentPresenceSettings;
   xrayHoverEnabled: boolean;
   folderOpenSessionBehavior: FolderOpenSessionBehavior;
+  sessionLoadRevealMode: SessionLoadRevealMode;
   sessionPickerShowTurns: boolean;
   cliChatPosition: CliChatPosition;
   vscodeBridge: VscodeBridgeSettings;

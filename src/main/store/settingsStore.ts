@@ -8,9 +8,64 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings>): AppSetti
   return {
     ...base,
     ...patch,
-    hackerMode: {
-      ...base.hackerMode,
-      ...(patch.hackerMode ?? {}),
+    hackerMode: (() => {
+      const merged = {
+        ...base.hackerMode,
+        ...(patch.hackerMode ?? {}),
+      };
+      return {
+        ...merged,
+        intensity:
+          merged.intensity === 'light' || merged.intensity === 'cinema'
+            ? merged.intensity
+            : 'medium',
+        rainMode: merged.rainMode === 'background' ? 'background' : 'side-panel',
+        orbitalOverflowMode:
+          merged.orbitalOverflowMode === 'zoom-canvas' ? 'zoom-canvas' : 'replace-oldest',
+        layoutMode:
+          merged.layoutMode === 'cinema-stream' ? 'cinema-stream' : 'orbital',
+        cinemaViewStyle:
+          merged.cinemaViewStyle === 'path-flood' ||
+          merged.cinemaViewStyle === 'multi-wall' ||
+          merged.cinemaViewStyle === 'vuln-matrix'
+            ? merged.cinemaViewStyle
+            : 'world-grid',
+        cinemaSyncTheme:
+          typeof merged.cinemaSyncTheme === 'boolean' ? merged.cinemaSyncTheme : true,
+        cinemaFlowMode:
+          merged.cinemaFlowMode === 'horizontal-wall' ? 'horizontal-wall' : 'columns',
+        cinemaActiveMode:
+          merged.cinemaActiveMode === 'cycle-priority' ? 'cycle-priority' : 'pin-top',
+        cinemaScrollSpeed:
+          typeof merged.cinemaScrollSpeed === 'number' && Number.isFinite(merged.cinemaScrollSpeed)
+            ? Math.max(0.2, Math.min(8, Number(merged.cinemaScrollSpeed.toFixed(1))))
+            : 1,
+        cinemaAgentSpeed:
+          typeof merged.cinemaAgentSpeed === 'number' && Number.isFinite(merged.cinemaAgentSpeed)
+            ? Math.max(0.2, Math.min(4, Number(merged.cinemaAgentSpeed.toFixed(1))))
+            : 1,
+        pathFloodTilt:
+          typeof merged.pathFloodTilt === 'boolean' ? merged.pathFloodTilt : true,
+        multiWallPerspective:
+          typeof merged.multiWallPerspective === 'boolean'
+            ? merged.multiWallPerspective
+            : true,
+      };
+    })(),
+    backgroundMonitoring: {
+      ...base.backgroundMonitoring,
+      ...(patch.backgroundMonitoring ?? {}),
+      enabled: Boolean(
+        patch.backgroundMonitoring?.enabled ?? base.backgroundMonitoring.enabled
+      ),
+      launchAtStartup: Boolean(
+        patch.backgroundMonitoring?.launchAtStartup ??
+          base.backgroundMonitoring.launchAtStartup
+      ),
+      notificationsEnabled: Boolean(
+        patch.backgroundMonitoring?.notificationsEnabled ??
+          base.backgroundMonitoring.notificationsEnabled
+      ),
     },
     panels: {
       ...base.panels,
@@ -24,10 +79,15 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings>): AppSetti
       ...base.audio,
       ...(patch.audio ?? {}),
     },
-    terminalGrid: {
-      ...base.terminalGrid,
-      ...(patch.terminalGrid ?? {}),
-    },
+    terminalGrid: (() => {
+      const merged = {
+        ...base.terminalGrid,
+        ...(patch.terminalGrid ?? {}),
+      };
+      merged.animationBudget =
+        merged.animationBudget === 'unlimited' ? 'unlimited' : 'smooth-6';
+      return merged;
+    })(),
     agentDock: (() => {
       const merged = {
         ...base.agentDock,
@@ -73,6 +133,28 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings>): AppSetti
       base.sessionIsolationMode === 'by-project-and-agent'
         ? (patch.sessionIsolationMode ?? base.sessionIsolationMode)
         : 'by-project',
+    sessionLoadRevealMode:
+      (patch.sessionLoadRevealMode ?? base.sessionLoadRevealMode) === 'instant'
+        ? 'instant'
+        : 'progressive',
+    reasoningFlowPosition: (() => {
+      const next = patch.reasoningFlowPosition ?? base.reasoningFlowPosition;
+      return next === 'side' || next === 'bottom' || next === 'floating' ? next : 'fullscreen';
+    })(),
+    reasoningFlowToolbarButton:
+      typeof (patch.reasoningFlowToolbarButton ?? base.reasoningFlowToolbarButton) === 'boolean'
+        ? Boolean(patch.reasoningFlowToolbarButton ?? base.reasoningFlowToolbarButton)
+        : true,
+    agentPresence: (() => {
+      const merged = {
+        ...base.agentPresence,
+        ...(patch.agentPresence ?? {}),
+      };
+      return {
+        enabled: Boolean(merged.enabled),
+        style: merged.style === 'agent-companion' ? 'agent-companion' : 'robot-swarm',
+      };
+    })(),
     codeGuard: (() => {
       const merged = {
         ...base.codeGuard,
@@ -83,6 +165,10 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings>): AppSetti
         return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : def;
       };
       merged.enabled = Boolean(merged.enabled);
+      merged.autoScanOnOpen =
+        typeof merged.autoScanOnOpen === 'boolean' ? merged.autoScanOnOpen : true;
+      merged.respectGitignore =
+        typeof merged.respectGitignore === 'boolean' ? merged.respectGitignore : true;
       merged.liveScanEnabled = Boolean(merged.liveScanEnabled);
       merged.excludeMetaAndGenerated =
         typeof merged.excludeMetaAndGenerated === 'boolean'
@@ -102,6 +188,7 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings>): AppSetti
       merged.maxNestingDepth = clampNum(merged.maxNestingDepth, 5, 2, 15);
       merged.maxParameters = clampNum(merged.maxParameters, 6, 2, 20);
       merged.maxFanOut = clampNum(merged.maxFanOut, 15, 3, 100);
+      merged.maxDuplicateLines = clampNum(merged.maxDuplicateLines, 25, 10, 200);
       merged.disabledRules = Array.isArray(merged.disabledRules)
         ? merged.disabledRules
         : [];

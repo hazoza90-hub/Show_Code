@@ -8,7 +8,6 @@ import {
   GitCompare,
   Network,
   Play,
-  Radio,
   RotateCcw,
   ScanSearch,
   ShieldCheck,
@@ -23,7 +22,10 @@ import { applyMonacoLiveSpotlightDecorations } from '../../lib/monacoLiveSpotlig
 import { MonacoTypingController } from '../../lib/typingEngine';
 import { maskCodeSecrets, maskPath } from '../../lib/privacyMask';
 import { AgentLogo, getAgentDisplayName } from '../common/AgentLogo';
+import { AgentPresenceOverlay } from './AgentPresenceOverlay';
 import { CodeXrayCard } from './CodeXrayCard';
+import type { PresenceActivity } from '../../lib/agentPresence';
+import appIconUrl from '../../assets/app-icon.png';
 
 function getOrCreateTabModel(
   filePath: string,
@@ -46,6 +48,7 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
   const settings = useAppStore((s) => s.settings);
   const workspacePath = useAppStore((s) => s.workspacePath);
   const adapterStatus = useAppStore((s) => s.adapterStatus);
+  const agentStatus = useAppStore((s) => s.agentStatus);
   const tabs = useAppStore((s) => s.tabs);
   const activeTabId = useAppStore((s) => s.activeTabId);
   const manualPausedFollow = useAppStore((s) => s.manualPausedFollow);
@@ -77,8 +80,14 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
   const [inspectedLine, setInspectedLine] = useState<number | null>(null);
   const [xrayPinned, setXrayPinned] = useState(false);
   const [containerWidth, setContainerWidth] = useState(960);
+  const [presenceCoord, setPresenceCoord] = useState<{
+    x: number;
+    y: number;
+    activity: PresenceActivity;
+  } | null>(null);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const editorBoxRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const controllerRef = useRef<MonacoTypingController | null>(null);
   const runningJobIdRef = useRef<string | null>(null);
@@ -126,6 +135,32 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
     editorRef.current = editor;
     const controller = new MonacoTypingController();
     controller.attach(editor);
+    controller.setPresenceListener((pt) => {
+      if (!pt) {
+        setPresenceCoord(null);
+        return;
+      }
+      if (!useAppStore.getState().settings.agentPresence?.enabled) {
+        return;
+      }
+      try {
+        const visiblePos = editor.getScrolledVisiblePosition({
+          lineNumber: pt.line,
+          column: pt.col,
+        });
+        if (!visiblePos) {
+          setPresenceCoord(null);
+          return;
+        }
+        setPresenceCoord({
+          x: visiblePos.left,
+          y: visiblePos.top,
+          activity: pt.activity,
+        });
+      } catch {
+        setPresenceCoord(null);
+      }
+    });
     controllerRef.current = controller;
     xrayHintsDecorationsRef.current = editor.createDecorationsCollection([]);
     xrayActiveLineDecorationsRef.current = editor.createDecorationsCollection([]);
@@ -172,8 +207,10 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
   // Reset live editor state cleanly when tabs clear or DiffEditor mounts in its place
   useEffect(() => {
     if (!activeTab || showDiffEditor) {
+      controllerRef.current?.setPresenceListener(null);
       controllerRef.current?.detach();
       controllerRef.current = null;
+      setPresenceCoord(null);
       xrayHintsDecorationsRef.current?.clear();
       xrayHintsDecorationsRef.current = null;
       xrayActiveLineDecorationsRef.current?.clear();
@@ -209,8 +246,10 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
       xrayActiveLineDecorationsRef.current?.clear();
       readHighlightDecorationsRef.current?.clear();
       liveSpotlightDecorationsRef.current?.clear();
+      controllerRef.current?.setPresenceListener(null);
       controllerRef.current?.detach();
       controllerRef.current = null;
+      setPresenceCoord(null);
       editorRef.current = null;
     };
   }, []);
@@ -594,6 +633,55 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
     clearTabLiveSpotlight,
   ]);
 
+  useEffect(() => {
+    const enabled = settings.agentPresence?.enabled ?? false;
+    if (!enabled) {
+      setPresenceCoord(null);
+      return;
+    }
+    const editor = editorRef.current;
+    const spotlight = activeTab?.liveSpotlight ?? null;
+    if (!editorReady || !editor || showDiffEditor || paused || headJob || !spotlight) {
+      return;
+    }
+    const focusLine = spotlight.focusLine;
+    const focusCol = Math.max(
+      1,
+      spotlight.lineChanges.find((c) => c.lineNumber === focusLine)?.addedRanges[0]?.endCol ?? 1
+    );
+    try {
+      const visiblePos = editor.getScrolledVisiblePosition({
+        lineNumber: focusLine,
+        column: focusCol,
+      });
+      if (visiblePos) {
+        setPresenceCoord({
+          x: visiblePos.left,
+          y: visiblePos.top,
+          activity: 'editing-live',
+        });
+      } else {
+        setPresenceCoord(null);
+      }
+    } catch {
+      setPresenceCoord(null);
+    }
+  }, [
+    settings.agentPresence?.enabled,
+    editorReady,
+    activeTab?.id,
+    activeTab?.liveSpotlight?.tick,
+    headJob?.id,
+    showDiffEditor,
+    paused,
+  ]);
+
+  useEffect(() => {
+    if (!headJob && !activeTab?.liveSpotlight) {
+      setPresenceCoord(null);
+    }
+  }, [headJob?.id, activeTab?.liveSpotlight?.tick]);
+
   const handlePickFolder = async () => {
     await window.showcode?.pickWorkspaceFolder();
   };
@@ -624,7 +712,12 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
               boxShadow: '0 0 20px var(--accent-glow)',
             }}
           >
-            <Radio className="h-7 w-7 live-dot-pulse" style={{ color: 'var(--accent)' }} />
+            <img
+              src={appIconUrl}
+              alt="ShowCode"
+              className="h-10 w-10 object-contain"
+              draggable={false}
+            />
           </div>
 
           <h1
@@ -1006,7 +1099,7 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
         </div>
       </div>
 
-      <div className="h-[calc(100%-2rem)] w-full">
+      <div ref={editorBoxRef} className="relative h-[calc(100%-2rem)] w-full">
         {showDiffEditor && activeChange ? (
           <DiffEditor
             original={maskCodeSecrets(
@@ -1057,6 +1150,21 @@ export function CodeViewport({ paused = false }: { paused?: boolean }) {
             }}
           />
         )}
+        {!showDiffEditor &&
+          (settings.agentPresence?.enabled ?? false) &&
+          presenceCoord !== null && (
+            <AgentPresenceOverlay
+              visible
+              styleMode={settings.agentPresence?.style ?? 'robot-swarm'}
+              agent={agentStatus.agent}
+              model={agentStatus.model}
+              activity={presenceCoord.activity}
+              x={presenceCoord.x}
+              y={presenceCoord.y}
+              containerWidth={editorBoxRef.current?.clientWidth || containerWidth}
+              containerHeight={editorBoxRef.current?.clientHeight || 420}
+            />
+          )}
       </div>
 
       {/* Contextual Floating Code X-Ray Inspector Card */}

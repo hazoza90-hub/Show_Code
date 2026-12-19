@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import * as monaco from 'monaco-editor';
 import {
@@ -27,8 +27,10 @@ import { playKeyClick } from '../../lib/soundEngine';
 import { calculateTypingRate, MonacoTypingController, SCRAMBLE_GLYPHS } from '../../lib/typingEngine';
 import { getTokenColor, tokenizeLine } from '../../lib/codeHighlighter';
 import type { LiveInlineChange } from '../../lib/liveSpotlight';
+import type { PresenceActivity } from '../../lib/agentPresence';
 import { applyMonacoLiveSpotlightDecorations } from '../../lib/monacoLiveSpotlight';
 import { buildSideBySideRows, buildUnifiedDiffRows } from '../../lib/unifiedDiff';
+import { AgentPresenceOverlay } from './AgentPresenceOverlay';
 
 interface TerminalGridPaneProps {
   tab: EditorTab;
@@ -38,10 +40,10 @@ interface TerminalGridPaneProps {
   isInViewport?: boolean;
   inspectedLine?: number | null;
   xrayHintsByLine?: Record<number, string>;
-  onInspectLine?: (line: number) => void;
-  onFocusPane?: () => void;
-  onToggleMaximize?: () => void;
-  onOpenInReview?: () => void;
+  onInspectPaneLine?: (filePath: string, content: string, line: number) => void;
+  onFocusPaneId?: (tabId: string) => void;
+  onToggleMaximizeId?: (tabId: string) => void;
+  onOpenInReviewId?: (tabId: string) => void;
 }
 
 interface CodeLineRowProps {
@@ -58,7 +60,7 @@ interface CodeLineRowProps {
   dimmed: boolean;
   isInspected?: boolean;
   xrayHint?: string;
-  onClickLine?: () => void;
+  onClickLineNum?: (lineNum: number) => void;
   liveChange?: LiveInlineChange;
   showDeletedGhosts?: boolean;
   isLiveSpotlightMode?: boolean;
@@ -149,7 +151,7 @@ const CodeLineRow = memo(function CodeLineRow({
   dimmed,
   isInspected = false,
   xrayHint,
-  onClickLine,
+  onClickLineNum,
   liveChange,
   showDeletedGhosts = false,
   isLiveSpotlightMode = false,
@@ -183,8 +185,8 @@ const CodeLineRow = memo(function CodeLineRow({
   return (
     <div
       data-line-idx={lineNum - 1}
-      onClick={onClickLine}
-      className={`flex min-h-[1.35em] items-start px-1.5 ${onClickLine ? 'cursor-pointer hover:bg-white/[0.04]' : ''} ${lineClass} ${
+      onClick={onClickLineNum ? () => onClickLineNum(lineNum) : undefined}
+      className={`orbital-code-row flex min-h-[1.35em] items-start px-1.5 ${onClickLineNum ? 'cursor-pointer hover:bg-white/[0.04]' : ''} ${lineClass} ${
         dimmed
           ? isLiveSpotlightMode
             ? 'showcode-line-spotlight-dimmed'
@@ -194,7 +196,7 @@ const CodeLineRow = memo(function CodeLineRow({
     >
       {!rawTerminal && (
         <span
-          className="me-3 w-7 shrink-0 select-none text-right text-[10px]"
+          className="orbital-line-num me-3 w-7 shrink-0 select-none text-right text-[10px]"
           style={{
             color: isCursorLine ? 'var(--accent)' : 'var(--text-muted)',
           }}
@@ -282,11 +284,23 @@ function getOrCreateGridModel(
   return monaco.editor.createModel(initialValue, language, uri);
 }
 
+const GRID_LINE_WINDOW_THRESHOLD = 160;
+const GRID_INITIAL_WINDOW_BEFORE = 40;
+const GRID_INITIAL_WINDOW_AFTER = 100;
+const GRID_WINDOW_EXPAND_STEP = 160;
+
+function computeInitialLineWindow(focusIdx: number): { start: number; end: number } {
+  const safeFocus = Math.max(0, focusIdx);
+  const start = Math.max(0, safeFocus - GRID_INITIAL_WINDOW_BEFORE);
+  return { start, end: safeFocus + GRID_INITIAL_WINDOW_AFTER };
+}
+
 /**
  * Text/Terminal-style 60fps animator for 'terminal-frame' & 'raw-terminal' grid tiles.
  */
 function TextGridBody({
   tab,
+  displayName,
   canAnimate,
   rawTerminal,
   inspectedLine,
@@ -294,6 +308,7 @@ function TextGridBody({
   onInspectLine,
 }: {
   tab: EditorTab;
+  displayName?: string;
   canAnimate: boolean;
   rawTerminal: boolean;
   inspectedLine?: number | null;
@@ -301,13 +316,27 @@ function TextGridBody({
   onInspectLine?: (line: number) => void;
 }) {
   const settings = useAppStore((s) => s.settings);
+  const agentStatus = useAppStore((s) => s.agentStatus);
+  const currentTurnId = useAppStore((s) => s.currentTurnId);
   const consumeTabJob = useAppStore((s) => s.consumeTabJob);
   const clearTabLiveSpotlight = useAppStore((s) => s.clearTabLiveSpotlight);
   const privacy = settings.studio.privacyMasking;
   const focusDimming = settings.studio.focusDimming;
+  const agentPresence = settings.agentPresence;
   const headJob = tab.animationQueue[0] ?? null;
   const liveSpotlight = !headJob ? tab.liveSpotlight ?? null : null;
   const [showDeletedGhosts, setShowDeletedGhosts] = useState(false);
+  const [presenceCoord, setPresenceCoord] = useState<{
+    x: number;
+    y: number;
+    activity: PresenceActivity;
+  } | null>(null);
+  const parkedBotRef = useRef<{
+    turnId: number;
+    x: number;
+    y: number;
+    activity: PresenceActivity;
+  } | null>(null);
 
   const [renderState, setRenderState] = useState<TextRenderState>(() => {
     const initial = normalizeNewlines(maskCodeSecrets(tab.renderedContent, privacy));
@@ -322,10 +351,24 @@ function TextGridBody({
     };
   });
 
+  const [lineWindow, setLineWindow] = useState<{ start: number; end: number }>(() =>
+    computeInitialLineWindow(tab.readRange?.start ? tab.readRange.start - 1 : 0)
+  );
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrolledLineRef = useRef<number>(-1);
   const lastSpotlightScrollTickRef = useRef<number>(-1);
   const runningJobIdRef = useRef<string | null>(null);
+  const lastSyncedRef = useRef<{ content: string; privacy: boolean }>({
+    content: tab.renderedContent,
+    privacy,
+  });
+
+  useEffect(() => {
+    setLineWindow(
+      computeInitialLineWindow(tab.readRange?.start ? tab.readRange.start - 1 : 0)
+    );
+  }, [tab.id]);
 
   useEffect(() => {
     if (!liveSpotlight) {
@@ -354,9 +397,28 @@ function TextGridBody({
     };
   }, [tab.id, liveSpotlight?.tick, clearTabLiveSpotlight]);
 
-  // Sync settled content when idle or when privacyMasking toggles
+  // Sync settled content when idle or when privacyMasking toggles; ALWAYS clear stale
+  // readRange / cursorLine when a read finishes so dimming never stays stuck!
   useEffect(() => {
     if (headJob) return;
+    if (
+      lastSyncedRef.current.content === tab.renderedContent &&
+      lastSyncedRef.current.privacy === privacy
+    ) {
+      setRenderState((prev) =>
+        prev.readRange !== null || prev.cursorLine >= 0 || prev.scramble
+          ? {
+              ...prev,
+              cursorLine: -1,
+              cursorCol: 0,
+              scramble: '',
+              readRange: null,
+            }
+          : prev
+      );
+      return;
+    }
+    lastSyncedRef.current = { content: tab.renderedContent, privacy };
     const text = normalizeNewlines(maskCodeSecrets(tab.renderedContent, privacy));
     setRenderState({
       lines: text.length > 0 ? text.split('\n') : [''],
@@ -379,6 +441,46 @@ function TextGridBody({
           ? renderState.readRange.scanLine - 1
           : -1;
 
+  // Ensure active edit / scan / spotlight line is always inside the windowed slice
+  useEffect(() => {
+    if (targetScrollLine < 0 || renderState.lines.length <= GRID_LINE_WINDOW_THRESHOLD) {
+      return;
+    }
+    setLineWindow((prev) => {
+      if (targetScrollLine >= prev.start + 10 && targetScrollLine <= prev.end - 10) {
+        return prev;
+      }
+      return {
+        start: Math.max(0, targetScrollLine - 70),
+        end: Math.min(renderState.lines.length, targetScrollLine + 110),
+      };
+    });
+  }, [targetScrollLine, renderState.lines.length]);
+
+  const handleScroll = useCallback(
+    (e: React.UIEvent<HTMLDivElement>) => {
+      const total = renderState.lines.length;
+      if (total <= GRID_LINE_WINDOW_THRESHOLD) return;
+      const el = e.currentTarget;
+      const nearTop = el.scrollTop < 120;
+      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 180;
+      if (!nearTop && !nearBottom) return;
+      setLineWindow((prev) => {
+        let nextStart = prev.start;
+        let nextEnd = prev.end;
+        if (nearTop && prev.start > 0) {
+          nextStart = Math.max(0, prev.start - GRID_WINDOW_EXPAND_STEP);
+        }
+        if (nearBottom && prev.end < total) {
+          nextEnd = Math.min(total, prev.end + GRID_WINDOW_EXPAND_STEP);
+        }
+        if (nextStart === prev.start && nextEnd === prev.end) return prev;
+        return { start: nextStart, end: nextEnd };
+      });
+    },
+    [renderState.lines.length]
+  );
+
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || targetScrollLine < 0) return;
@@ -397,6 +499,85 @@ function TextGridBody({
       behavior: spotlightTickChanged ? 'smooth' : 'auto',
     });
   }, [targetScrollLine, liveSpotlight?.tick]);
+
+  // Recall parked mini bot immediately when a NEW agent turn begins
+  useEffect(() => {
+    if (parkedBotRef.current && parkedBotRef.current.turnId !== currentTurnId) {
+      parkedBotRef.current = null;
+      setPresenceCoord(null);
+    }
+  }, [currentTurnId]);
+
+  useEffect(() => {
+    if (!agentPresence?.enabled) {
+      parkedBotRef.current = null;
+      setPresenceCoord(null);
+      return;
+    }
+    const activeLineIdx =
+      liveSpotlight !== null
+        ? liveSpotlight.focusLine - 1
+        : renderState.cursorLine >= 0
+          ? renderState.cursorLine
+          : renderState.readRange
+            ? renderState.readRange.scanLine - 1
+            : -1;
+    const scrollEl = scrollRef.current;
+    if (activeLineIdx < 0 || !scrollEl) {
+      // Keep mini robot parked on this file (no dimming!) until a NEW turn starts
+      if (
+        (agentPresence.style ?? 'robot-swarm') === 'robot-swarm' &&
+        parkedBotRef.current?.turnId === currentTurnId
+      ) {
+        setPresenceCoord({
+          x: parkedBotRef.current.x,
+          y: parkedBotRef.current.y,
+          activity: parkedBotRef.current.activity,
+        });
+      } else {
+        setPresenceCoord(null);
+      }
+      return;
+    }
+    const lineEl = scrollEl.querySelector<HTMLElement>(`[data-line-idx="${activeLineIdx}"]`);
+    if (!lineEl) {
+      return;
+    }
+    const col =
+      liveSpotlight !== null
+        ? Math.max(
+            0,
+            (liveSpotlight.lineChanges.find((c) => c.lineNumber === liveSpotlight.focusLine)
+              ?.addedRanges[0]?.endCol ?? 1) - 1
+          )
+        : renderState.cursorLine >= 0
+          ? renderState.cursorCol
+          : 0;
+    const fontPx = Math.max(11, settings.fontSize - 1);
+    const charWidth = fontPx * 0.6;
+    const gutterWidth = rawTerminal ? 12 : 46;
+    const y = lineEl.offsetTop - scrollEl.scrollTop;
+    const x = gutterWidth + Math.min(col, 60) * charWidth;
+    const activity: PresenceActivity =
+      liveSpotlight !== null
+        ? 'editing-live'
+        : renderState.readRange !== null
+          ? 'reading'
+          : 'typing';
+    parkedBotRef.current = { turnId: currentTurnId, x, y, activity };
+    setPresenceCoord({ x, y, activity });
+  }, [
+    agentPresence?.enabled,
+    agentPresence?.style,
+    currentTurnId,
+    liveSpotlight?.tick,
+    liveSpotlight?.focusLine,
+    renderState.cursorLine,
+    renderState.cursorCol,
+    renderState.readRange?.scanLine,
+    rawTerminal,
+    settings.fontSize,
+  ]);
 
   // Run head animation job if allowed by concurrency mode
   useEffect(() => {
@@ -687,16 +868,18 @@ function TextGridBody({
   }, [tab.id, headJob?.id, canAnimate, consumeTabJob]);
 
   return (
-    <div
-      ref={scrollRef}
-      dir="ltr"
-      className="flex-1 overflow-auto p-2.5 font-mono leading-relaxed"
-      style={{
-        backgroundColor: rawTerminal ? 'var(--bg-app)' : 'var(--bg-editor)',
-        fontSize: `${Math.max(11, settings.fontSize - 1)}px`,
-        fontFamily: `'${settings.fontFamily}', Consolas, monospace`,
-      }}
-    >
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        dir="ltr"
+        className="orbital-pane-body flex-1 overflow-auto p-2.5 font-mono leading-relaxed"
+        style={{
+          backgroundColor: rawTerminal ? 'var(--bg-app)' : 'var(--bg-editor)',
+          fontSize: `${Math.max(11, settings.fontSize - 1)}px`,
+          fontFamily: `'${settings.fontFamily}', Consolas, monospace`,
+        }}
+      >
       {rawTerminal && (
         <div
           className="mb-1.5 text-[11px] opacity-75 hacker-phosphor"
@@ -707,17 +890,24 @@ function TextGridBody({
       )}
 
       {(() => {
-        const isAnimatingWindow = renderState.lines.length > 260 && headJob !== null;
+        const totalLines = renderState.lines.length;
         const focusIdx = targetScrollLine >= 0 ? targetScrollLine : 0;
-        const startIdx = isAnimatingWindow ? Math.max(0, focusIdx - 110) : 0;
-        const endIdx = isAnimatingWindow
-          ? Math.min(renderState.lines.length, focusIdx + 111)
-          : renderState.lines.length;
+        let startIdx = 0;
+        let endIdx = totalLines;
+        if (totalLines > GRID_LINE_WINDOW_THRESHOLD) {
+          if (headJob !== null) {
+            startIdx = Math.max(0, focusIdx - 80);
+            endIdx = Math.min(totalLines, focusIdx + 100);
+          } else {
+            startIdx = Math.max(0, Math.min(lineWindow.start, totalLines));
+            endIdx = Math.min(totalLines, Math.max(lineWindow.end, startIdx + 100));
+          }
+        }
         const slice =
-          startIdx === 0 && endIdx === renderState.lines.length
+          startIdx === 0 && endIdx === totalLines
             ? renderState.lines
             : renderState.lines.slice(startIdx, endIdx);
-        const hiddenBelow = renderState.lines.length - endIdx;
+        const hiddenBelow = totalLines - endIdx;
         const liveChangeMap = new Map<number, LiveInlineChange>();
         if (liveSpotlight) {
           for (const c of liveSpotlight.lineChanges) {
@@ -748,12 +938,19 @@ function TextGridBody({
         return (
           <>
             {startIdx > 0 && (
-              <div
-                className="px-1.5 py-0.5 text-[10px] opacity-55 select-none"
+              <button
+                type="button"
+                onClick={() =>
+                  setLineWindow((prev) => ({
+                    start: Math.max(0, prev.start - GRID_WINDOW_EXPAND_STEP),
+                    end: prev.end,
+                  }))
+                }
+                className="block w-full px-1.5 py-0.5 text-left text-[10px] opacity-65 transition-opacity hover:opacity-100 select-none"
                 style={{ color: 'var(--text-muted)' }}
               >
                 ··· {startIdx} lines above ···
-              </div>
+              </button>
             )}
             {startIdx === 0 && renderGhostRows(0)}
             {slice.map((line, relIdx) => {
@@ -811,7 +1008,7 @@ function TextGridBody({
                     dimmed={dimmed}
                     isInspected={inspectedLine === lineNum}
                     xrayHint={xrayHintsByLine?.[lineNum]}
-                    onClickLine={onInspectLine ? () => onInspectLine(lineNum) : undefined}
+                    onClickLineNum={onInspectLine}
                     liveChange={liveChange}
                     showDeletedGhosts={showDeletedGhosts}
                     isLiveSpotlightMode={liveSpotlight !== null}
@@ -821,16 +1018,39 @@ function TextGridBody({
               );
             })}
             {hiddenBelow > 0 && (
-              <div
-                className="px-1.5 py-0.5 text-[10px] opacity-55 select-none"
+              <button
+                type="button"
+                onClick={() =>
+                  setLineWindow((prev) => ({
+                    start: prev.start,
+                    end: Math.min(totalLines, prev.end + GRID_WINDOW_EXPAND_STEP),
+                  }))
+                }
+                className="block w-full px-1.5 py-0.5 text-left text-[10px] opacity-65 transition-opacity hover:opacity-100 select-none"
                 style={{ color: 'var(--text-muted)' }}
               >
                 ··· {hiddenBelow} lines below ···
-              </div>
+              </button>
             )}
           </>
         );
       })()}
+      </div>
+      {(agentPresence?.enabled ?? false) && presenceCoord !== null && (
+        <AgentPresenceOverlay
+          visible
+          compact
+          styleMode={agentPresence?.style ?? 'robot-swarm'}
+          agent={agentStatus.agent}
+          model={agentStatus.model}
+          activity={presenceCoord.activity}
+          x={presenceCoord.x}
+          y={presenceCoord.y}
+          containerWidth={scrollRef.current?.clientWidth || 360}
+          containerHeight={scrollRef.current?.clientHeight || 240}
+          fileName={displayName ?? tab.fileName}
+        />
+      )}
     </div>
   );
 }
@@ -840,22 +1060,31 @@ function TextGridBody({
  */
 function MonacoGridBody({
   tab,
+  displayName,
   canAnimate,
   inspectedLine,
   xrayHintsByLine,
   onInspectLine,
 }: {
   tab: EditorTab;
+  displayName?: string;
   canAnimate: boolean;
   inspectedLine?: number | null;
   xrayHintsByLine?: Record<number, string>;
   onInspectLine?: (line: number) => void;
 }) {
   const settings = useAppStore((s) => s.settings);
+  const agentStatus = useAppStore((s) => s.agentStatus);
   const xrayEnabled = useAppStore((s) => s.xrayEnabled);
   const consumeTabJob = useAppStore((s) => s.consumeTabJob);
   const clearTabLiveSpotlight = useAppStore((s) => s.clearTabLiveSpotlight);
   const [editorReady, setEditorReady] = useState(false);
+  const [presenceCoord, setPresenceCoord] = useState<{
+    x: number;
+    y: number;
+    activity: PresenceActivity;
+  } | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const controllerRef = useRef<MonacoTypingController | null>(null);
   const runningJobIdRef = useRef<string | null>(null);
@@ -879,6 +1108,32 @@ function MonacoGridBody({
     editorRef.current = editor;
     const ctrl = new MonacoTypingController();
     ctrl.attach(editor);
+    ctrl.setPresenceListener((pt) => {
+      if (!pt) {
+        setPresenceCoord(null);
+        return;
+      }
+      if (!useAppStore.getState().settings.agentPresence?.enabled) {
+        return;
+      }
+      try {
+        const visiblePos = editor.getScrolledVisiblePosition({
+          lineNumber: pt.line,
+          column: pt.col,
+        });
+        if (!visiblePos) {
+          setPresenceCoord(null);
+          return;
+        }
+        setPresenceCoord({
+          x: visiblePos.left,
+          y: visiblePos.top,
+          activity: pt.activity,
+        });
+      } catch {
+        setPresenceCoord(null);
+      }
+    });
     controllerRef.current = ctrl;
     hintsDecorationsRef.current = editor.createDecorationsCollection([]);
     inspectedDecorationsRef.current = editor.createDecorationsCollection([]);
@@ -925,8 +1180,10 @@ function MonacoGridBody({
       inspectedDecorationsRef.current?.clear();
       liveSpotlightDecorationsRef.current?.clear();
       lastSpotlightTickRef.current = -1;
+      controllerRef.current?.setPresenceListener(null);
       controllerRef.current?.detach();
       controllerRef.current = null;
+      setPresenceCoord(null);
       const editor = editorRef.current;
       if (editor) {
         editor.setModel(null);
@@ -1102,8 +1359,50 @@ function MonacoGridBody({
     clearTabLiveSpotlight,
   ]);
 
+  useEffect(() => {
+    const enabled = settings.agentPresence?.enabled ?? false;
+    if (!enabled) {
+      setPresenceCoord(null);
+      return;
+    }
+    const editor = editorRef.current;
+    const spotlight = tab.liveSpotlight ?? null;
+    if (!editorReady || !editor || headJob || !spotlight) {
+      if (!headJob && !spotlight) setPresenceCoord(null);
+      return;
+    }
+    const focusLine = spotlight.focusLine;
+    const focusCol = Math.max(
+      1,
+      spotlight.lineChanges.find((c) => c.lineNumber === focusLine)?.addedRanges[0]?.endCol ?? 1
+    );
+    try {
+      const visiblePos = editor.getScrolledVisiblePosition({
+        lineNumber: focusLine,
+        column: focusCol,
+      });
+      if (visiblePos) {
+        setPresenceCoord({
+          x: visiblePos.left,
+          y: visiblePos.top,
+          activity: 'editing-live',
+        });
+      } else {
+        setPresenceCoord(null);
+      }
+    } catch {
+      setPresenceCoord(null);
+    }
+  }, [
+    settings.agentPresence?.enabled,
+    editorReady,
+    tab.id,
+    tab.liveSpotlight?.tick,
+    headJob?.id,
+  ]);
+
   return (
-    <div dir="ltr" className="min-h-0 flex-1 overflow-hidden">
+    <div ref={boxRef} dir="ltr" className="relative min-h-0 flex-1 overflow-hidden">
       <Editor
         theme={settings.theme}
         onMount={handleMount}
@@ -1121,6 +1420,21 @@ function MonacoGridBody({
           automaticLayout: true,
         }}
       />
+      {(settings.agentPresence?.enabled ?? false) && presenceCoord !== null && (
+        <AgentPresenceOverlay
+          visible
+          compact
+          styleMode={settings.agentPresence?.style ?? 'robot-swarm'}
+          agent={agentStatus.agent}
+          model={agentStatus.model}
+          activity={presenceCoord.activity}
+          x={presenceCoord.x}
+          y={presenceCoord.y}
+          containerWidth={boxRef.current?.clientWidth || 360}
+          containerHeight={boxRef.current?.clientHeight || 240}
+          fileName={displayName ?? tab.fileName}
+        />
+      )}
     </div>
   );
 }
@@ -1154,7 +1468,7 @@ function PaneDiffBody({
     return (
       <div
         dir="ltr"
-        className="flex min-h-0 flex-1 flex-col overflow-auto font-mono leading-relaxed"
+        className="orbital-pane-body flex min-h-0 flex-1 flex-col overflow-auto font-mono leading-relaxed"
         style={{ backgroundColor: 'var(--bg-editor)', ...fontStyle }}
       >
         <div
@@ -1243,7 +1557,7 @@ function PaneDiffBody({
   return (
     <div
       dir="ltr"
-      className="min-h-0 flex-1 overflow-auto p-1.5 font-mono leading-relaxed"
+      className="orbital-pane-body min-h-0 flex-1 overflow-auto p-1.5 font-mono leading-relaxed"
       style={{ backgroundColor: 'var(--bg-editor)', ...fontStyle }}
     >
       {rows.map((row, idx) => {
@@ -1308,13 +1622,16 @@ function LightweightOffscreenBody({
   canAnimate: boolean;
   rawTerminal: boolean;
 }) {
-  const settings = useAppStore((s) => s.settings);
+  const privacy = useAppStore((s) => s.settings.studio.privacyMasking);
+  const fontSize = useAppStore((s) => s.settings.fontSize);
+  const fontFamily = useAppStore((s) => s.settings.fontFamily);
+  const typingConcurrency = useAppStore((s) => s.settings.terminalGrid.typingConcurrency);
   const consumeTabJob = useAppStore((s) => s.consumeTabJob);
-  const privacy = settings.studio.privacyMasking;
   const headJob = tab.animationQueue[0] ?? null;
 
   useEffect(() => {
-    if (!headJob || !canAnimate) return;
+    if (!headJob) return;
+    if (!canAnimate && typingConcurrency !== 'parallel') return;
     const settled =
       headJob.kind === 'edit-diff'
         ? headJob.newContent
@@ -1322,29 +1639,52 @@ function LightweightOffscreenBody({
           ? headJob.targetContent
           : tab.renderedContent;
     consumeTabJob(tab.id, headJob.id, settled);
-  }, [tab.id, tab.renderedContent, headJob?.id, canAnimate, consumeTabJob]);
+  }, [tab.id, tab.renderedContent, headJob?.id, canAnimate, typingConcurrency, consumeTabJob]);
 
   const masked = normalizeNewlines(maskCodeSecrets(tab.renderedContent, privacy));
-  const allLines = masked.length > 0 ? masked.split('\n') : [''];
-  const previewText = allLines.slice(0, 24).join('\n');
+  const { allLines, previewLines } = useMemo(() => {
+    const lines = masked.length > 0 ? masked.split('\n') : [''];
+    return { allLines: lines, previewLines: lines.slice(0, 24) };
+  }, [masked]);
 
   return (
     <div
       dir="ltr"
-      className="min-h-0 flex-1 overflow-hidden p-2.5 font-mono leading-relaxed"
+      className="orbital-pane-body min-h-0 flex-1 overflow-hidden p-2.5 font-mono leading-relaxed"
       style={{
         backgroundColor: rawTerminal ? 'var(--bg-app)' : 'var(--bg-editor)',
-        fontSize: `${Math.max(11, settings.fontSize - 1)}px`,
-        fontFamily: `'${settings.fontFamily}', Consolas, monospace`,
-        color: rawTerminal ? 'var(--accent)' : 'var(--text-secondary)',
+        fontSize: `${Math.max(11, fontSize - 1)}px`,
+        fontFamily: `'${fontFamily}', Consolas, monospace`,
+        color: rawTerminal ? 'var(--accent)' : 'var(--text-primary)',
       }}
     >
-      <pre className="m-0 whitespace-pre-wrap break-words font-inherit opacity-85">
-        {previewText}
-      </pre>
+      {previewLines.map((line, idx) => (
+        <div key={idx} className="orbital-code-row flex min-h-[1.35em] items-start px-1.5">
+          {!rawTerminal && (
+            <span
+              className="orbital-line-num w-8 shrink-0 pr-2 text-right text-[10px] select-none"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              {idx + 1}
+            </span>
+          )}
+          <span
+            className="min-w-0 flex-1 whitespace-pre-wrap break-words"
+            style={rawTerminal ? { color: 'var(--accent)' } : undefined}
+          >
+            {rawTerminal
+              ? line
+              : tokenizeLine(line).map((tok, tIdx) => (
+                  <span key={tIdx} style={{ color: getTokenColor(tok.kind) }}>
+                    {tok.text}
+                  </span>
+                ))}
+          </span>
+        </div>
+      ))}
       {allLines.length > 24 && (
         <div
-          className="mt-1.5 text-[10px] opacity-55 select-none"
+          className="mt-1.5 text-[10px] opacity-65 select-none"
           style={{ color: 'var(--text-muted)' }}
         >
           ··· {allLines.length} lines total ···
@@ -1354,7 +1694,7 @@ function LightweightOffscreenBody({
   );
 }
 
-export function TerminalGridPane({
+export const TerminalGridPane = memo(function TerminalGridPane({
   tab,
   displayName,
   canAnimate,
@@ -1362,11 +1702,21 @@ export function TerminalGridPane({
   isInViewport = true,
   inspectedLine = null,
   xrayHintsByLine,
-  onInspectLine,
-  onFocusPane,
-  onToggleMaximize,
-  onOpenInReview,
+  onInspectPaneLine,
+  onFocusPaneId,
+  onToggleMaximizeId,
+  onOpenInReviewId,
 }: TerminalGridPaneProps) {
+  const onInspectLine = useCallback(
+    (line: number) => {
+      onInspectPaneLine?.(tab.filePath, tab.content, line);
+    },
+    [onInspectPaneLine, tab.filePath, tab.content]
+  );
+  const stableOnInspectLine = onInspectPaneLine ? onInspectLine : undefined;
+  const onFocusPane = onFocusPaneId ? () => onFocusPaneId(tab.id) : undefined;
+  const onToggleMaximize = onToggleMaximizeId ? () => onToggleMaximizeId(tab.id) : undefined;
+  const onOpenInReview = onOpenInReviewId ? () => onOpenInReviewId(tab.id) : undefined;
   const { t } = useTranslation();
   const paneStyle = useAppStore((s) => s.settings.terminalGrid.paneStyle);
   const privacy = useAppStore((s) => s.settings.studio.privacyMasking);
@@ -1391,7 +1741,7 @@ export function TerminalGridPane({
     <div
       data-pane-id={tab.id}
       onMouseDown={onFocusPane}
-      className="flex min-h-0 flex-col overflow-hidden rounded-xl border transition-colors duration-150"
+      className="hacker-pane-frame flex min-h-0 flex-col overflow-hidden rounded-xl border transition-colors duration-150"
       style={{
         backgroundColor: isRaw ? 'var(--bg-app)' : 'var(--bg-surface)',
         borderColor: isBusy ? 'var(--accent)' : 'var(--border)',
@@ -1408,7 +1758,7 @@ export function TerminalGridPane({
       <div
         dir="ltr"
         onDoubleClick={onToggleMaximize}
-        className="flex h-7 shrink-0 items-center justify-between gap-1.5 border-b px-2 font-mono text-[11px]"
+        className={`orbital-pane-header flex h-7 shrink-0 items-center justify-between gap-1.5 border-b px-2 font-mono text-[11px] ${isBusy ? 'orbital-pane-header-busy' : ''}`}
         style={{
           backgroundColor: isRaw ? 'var(--bg-app)' : 'var(--bg-elevated)',
           borderColor: 'var(--border)',
@@ -1472,18 +1822,28 @@ export function TerminalGridPane({
             </span>
           )}
 
-          {isEdit && (tab.linesAdded > 0 || tab.linesRemoved > 0) && (
-            <span className="flex items-center gap-1 text-[10px]">
-              <span style={{ color: 'var(--edit-add)' }}>+{tab.linesAdded}</span>
-              <span style={{ color: 'var(--edit-remove)' }}>-{tab.linesRemoved}</span>
-            </span>
-          )}
+          {(() => {
+            const addedCount = change ? Math.max(tab.linesAdded, change.linesAdded) : tab.linesAdded;
+            const removedCount = change
+              ? Math.max(tab.linesRemoved, change.linesRemoved)
+              : tab.linesRemoved;
+            const isModified = addedCount > 0 || removedCount > 0;
+            return (
+              <span
+                className={`flex items-center gap-1 text-[10px] tabular-nums ${isModified ? 'font-semibold' : 'opacity-60'}`}
+                title={isModified ? `+${addedCount} / -${removedCount}` : t('readOnlyTab')}
+              >
+                <span style={{ color: 'var(--edit-add)' }}>+{addedCount}</span>
+                <span style={{ color: 'var(--edit-remove)' }}>-{removedCount}</span>
+              </span>
+            );
+          })()}
 
           {change && (
             <button
               type="button"
               onClick={() => setShowDiff((prev) => !prev)}
-              className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold transition-colors"
+              className="orbital-pane-actions flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold transition-colors"
               style={{
                 backgroundColor: showDiff ? 'var(--accent)' : 'var(--bg-surface)',
                 borderColor: showDiff ? 'var(--accent)' : 'var(--border)',
@@ -1500,7 +1860,7 @@ export function TerminalGridPane({
             <button
               type="button"
               onClick={onOpenInReview}
-              className="rounded p-0.5 opacity-65 transition-opacity hover:opacity-100"
+              className="orbital-pane-actions rounded p-0.5 opacity-65 transition-opacity hover:opacity-100"
               title={t('openInReviewTooltip')}
               aria-label={t('openInReviewTooltip')}
             >
@@ -1512,7 +1872,7 @@ export function TerminalGridPane({
             <button
               type="button"
               onClick={onToggleMaximize}
-              className="rounded p-0.5 opacity-65 transition-opacity hover:opacity-100"
+              className="orbital-pane-actions rounded p-0.5 opacity-65 transition-opacity hover:opacity-100"
               title={isMaximized ? t('paneRestoreTooltip') : t('paneMaximizeTooltip')}
               aria-label={isMaximized ? t('paneRestoreTooltip') : t('paneMaximizeTooltip')}
             >
@@ -1527,7 +1887,7 @@ export function TerminalGridPane({
           <button
             type="button"
             onClick={() => closeTab(tab.id)}
-            className="rounded p-0.5 opacity-60 transition-opacity hover:opacity-100"
+            className="orbital-pane-actions rounded p-0.5 opacity-60 transition-opacity hover:opacity-100"
             aria-label={`Close ${tab.fileName}`}
           >
             <X className="h-3 w-3" />
@@ -1615,21 +1975,23 @@ export function TerminalGridPane({
       ) : paneStyle === 'monaco-split' ? (
         <MonacoGridBody
           tab={tab}
+          displayName={displayName}
           canAnimate={canAnimate}
           inspectedLine={inspectedLine}
           xrayHintsByLine={xrayHintsByLine}
-          onInspectLine={onInspectLine}
+          onInspectLine={stableOnInspectLine}
         />
       ) : (
         <TextGridBody
           tab={tab}
+          displayName={displayName}
           canAnimate={canAnimate}
           rawTerminal={isRaw}
           inspectedLine={inspectedLine}
           xrayHintsByLine={xrayHintsByLine}
-          onInspectLine={onInspectLine}
+          onInspectLine={stableOnInspectLine}
         />
       )}
     </div>
   );
-}
+});

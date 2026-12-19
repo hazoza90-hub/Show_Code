@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { extname, join, posix, relative, resolve } from 'node:path';
 import type { ProjectAnalysis, ProjectFileNode } from '../../shared/types/ipc.ts';
 import {
@@ -10,6 +11,19 @@ import {
   isUnsafeWorkspaceRoot,
   safeReadTextFile,
 } from './fileSnapshotCache.ts';
+import { createGitignoreMatcher } from './gitignoreMatcher.ts';
+
+export interface AnalyzeWorkspaceOptions {
+  respectGitignore?: boolean;
+  signal?: AbortSignal;
+  contentOutMap?: Map<string, string>;
+}
+
+const ASYNC_YIELD_BUDGET_MS = 12;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((r) => setImmediate(r));
+}
 
 interface PathAliasRule {
   prefix: string;
@@ -480,16 +494,122 @@ function toExternalPackageName(specifier: string, language: string): string {
   return specifier.split('/')[0] || specifier;
 }
 
+function finalizeProjectAnalysis(
+  root: string,
+  truncated: boolean,
+  langTotals: Map<string, { files: number; lines: number }>,
+  rawNodes: Array<{
+    node: ProjectFileNode;
+    specifiers: string[];
+    relPosix: string;
+  }>,
+  totalLines: number,
+  edges: Array<{ from: string; to: string }>
+): ProjectAnalysis {
+  const languages = Array.from(langTotals.entries())
+    .map(([language, stats]) => ({
+      language,
+      files: stats.files,
+      lines: stats.lines,
+    }))
+    .sort((a, b) => b.files - a.files || b.lines - a.lines);
+
+  return {
+    workspacePath: root,
+    totalFiles: rawNodes.length,
+    totalLines,
+    truncated,
+    languages,
+    nodes: rawNodes.map((r) => r.node),
+    edges,
+    generatedAt: Date.now(),
+  };
+}
+
+function buildLookupTables(collected: Array<{ fullPath: string; relPosix: string }>): {
+  relToNodeId: Map<string, string>;
+  dirToGoFile: Map<string, string>;
+} {
+  const relToNodeId = new Map<string, string>();
+  const dirToGoFile = new Map<string, string>();
+  for (const item of collected) {
+    relToNodeId.set(item.relPosix.toLowerCase(), item.fullPath);
+    if (item.relPosix.toLowerCase().endsWith('.go')) {
+      const dirKey = posix.dirname(item.relPosix).toLowerCase();
+      const normalizedDirKey = dirKey === '.' ? '' : dirKey;
+      const isTest = item.relPosix.toLowerCase().endsWith('_test.go');
+      const existingGo = dirToGoFile.get(normalizedDirKey);
+      if (!existingGo || (existingGo.toLowerCase().endsWith('_test.go') && !isTest)) {
+        dirToGoFile.set(normalizedDirKey, item.fullPath);
+      }
+    }
+  }
+  return { relToNodeId, dirToGoFile };
+}
+
+function linkNodeEdges(
+  entry: {
+    node: ProjectFileNode;
+    specifiers: string[];
+    relPosix: string;
+  },
+  aliasRules: PathAliasRule[],
+  goModulePrefix: string | null,
+  dirToGoFile: Map<string, string>,
+  relToNodeId: Map<string, string>,
+  nodeById: Map<string, ProjectFileNode>,
+  edgeSeen: Set<string>,
+  edges: Array<{ from: string; to: string }>
+): void {
+  const importSet = new Set<string>();
+  const externalSet = new Set<string>();
+
+  for (const spec of entry.specifiers) {
+    const targetId = resolveImportTarget(
+      spec,
+      entry.relPosix,
+      entry.node.language,
+      aliasRules,
+      goModulePrefix,
+      dirToGoFile,
+      relToNodeId
+    );
+    if (targetId && targetId !== entry.node.id) {
+      importSet.add(targetId);
+      const edgeKey = `${entry.node.id}=>${targetId}`;
+      if (!edgeSeen.has(edgeKey)) {
+        edgeSeen.add(edgeKey);
+        edges.push({ from: entry.node.id, to: targetId });
+      }
+      const targetNode = nodeById.get(targetId);
+      if (targetNode && !targetNode.importedBy.includes(entry.node.id)) {
+        targetNode.importedBy.push(entry.node.id);
+      }
+    } else if (!spec.startsWith('.')) {
+      const pkg = toExternalPackageName(spec, entry.node.language);
+      if (pkg && !pkg.startsWith('@/')) {
+        externalSet.add(pkg);
+      }
+    }
+  }
+
+  entry.node.imports = Array.from(importSet);
+  entry.node.externalImports = Array.from(externalSet);
+}
+
 export function analyzeWorkspaceProject(
   workspacePath: string,
   maxFiles = 5000,
-  timeBudgetMs = 2500
+  timeBudgetMs = 2500,
+  options?: AnalyzeWorkspaceOptions
 ): ProjectAnalysis | null {
   if (!workspacePath || !existsSync(workspacePath) || isUnsafeWorkspaceRoot(workspacePath)) {
     return null;
   }
 
   const root = resolve(workspacePath);
+  const gitignore =
+    options?.respectGitignore === false ? null : createGitignoreMatcher(root);
   const collected: Array<{ fullPath: string; relPosix: string }> = [];
   let truncated = false;
   const deadline = Date.now() + timeBudgetMs;
@@ -514,6 +634,7 @@ export function analyzeWorkspaceProject(
         break;
       }
       const full = join(dirPath, entry.name);
+      const relPosix = relative(root, full).replace(/\\/g, '/');
       if (entry.isDirectory()) {
         const lowerName = entry.name.toLowerCase();
         if (
@@ -521,7 +642,8 @@ export function analyzeWorkspaceProject(
           lowerName === 'appdata' ||
           lowerName === 'onedrive' ||
           BUILD_ARTIFACT_DIRS.has(lowerName) ||
-          entry.name.startsWith('.')
+          entry.name.startsWith('.') ||
+          (gitignore?.hasRules && gitignore.isIgnored(relPosix, true))
         ) {
           continue;
         }
@@ -529,11 +651,11 @@ export function analyzeWorkspaceProject(
       } else if (entry.isFile()) {
         if (BINARY_EXTS.has(extname(entry.name).toLowerCase())) continue;
         if (isBuildArtifactPath(full)) continue;
+        if (gitignore?.hasRules && gitignore.isIgnored(relPosix, false)) continue;
         if (collected.length >= maxFiles) {
           truncated = true;
           break;
         }
-        const relPosix = relative(root, full).replace(/\\/g, '/');
         collected.push({ fullPath: full, relPosix });
       }
     }
@@ -541,21 +663,7 @@ export function analyzeWorkspaceProject(
 
   walk(root, 0);
 
-  const relToNodeId = new Map<string, string>();
-  const dirToGoFile = new Map<string, string>();
-  for (const item of collected) {
-    relToNodeId.set(item.relPosix.toLowerCase(), item.fullPath);
-    if (item.relPosix.toLowerCase().endsWith('.go')) {
-      const dirKey = posix.dirname(item.relPosix).toLowerCase();
-      const normalizedDirKey = dirKey === '.' ? '' : dirKey;
-      const isTest = item.relPosix.toLowerCase().endsWith('_test.go');
-      const existingGo = dirToGoFile.get(normalizedDirKey);
-      if (!existingGo || (existingGo.toLowerCase().endsWith('_test.go') && !isTest)) {
-        dirToGoFile.set(normalizedDirKey, item.fullPath);
-      }
-    }
-  }
-
+  const { relToNodeId, dirToGoFile } = buildLookupTables(collected);
   const { rules: aliasRules, goModulePrefix } = loadProjectAliasRules(root);
   const langTotals = new Map<string, { files: number; lines: number }>();
   const rawNodes: Array<{
@@ -574,6 +682,7 @@ export function analyzeWorkspaceProject(
     }
     const text = safeReadTextFile(item.fullPath);
     if (text === null) continue;
+    options?.contentOutMap?.set(item.fullPath, text);
 
     const lines = text.length === 0 ? 0 : text.split(/\r?\n/).length;
     totalLines += lines;
@@ -615,58 +724,193 @@ export function analyzeWorkspaceProject(
   const edgeSeen = new Set<string>();
 
   for (const entry of rawNodes) {
-    const importSet = new Set<string>();
-    const externalSet = new Set<string>();
+    linkNodeEdges(
+      entry,
+      aliasRules,
+      goModulePrefix,
+      dirToGoFile,
+      relToNodeId,
+      nodeById,
+      edgeSeen,
+      edges
+    );
+  }
 
-    for (const spec of entry.specifiers) {
-      const targetId = resolveImportTarget(
-        spec,
-        entry.relPosix,
-        entry.node.language,
-        aliasRules,
-        goModulePrefix,
-        dirToGoFile,
-        relToNodeId
-      );
-      if (targetId && targetId !== entry.node.id) {
-        importSet.add(targetId);
-        const edgeKey = `${entry.node.id}=>${targetId}`;
-        if (!edgeSeen.has(edgeKey)) {
-          edgeSeen.add(edgeKey);
-          edges.push({ from: entry.node.id, to: targetId });
+  return finalizeProjectAnalysis(root, truncated, langTotals, rawNodes, totalLines, edges);
+}
+
+/**
+ * Non-blocking time-sliced project analyzer that yields to the event loop every ~12ms
+ * and supports instant AbortSignal cancellation so large monorepos never freeze Electron.
+ */
+export async function analyzeWorkspaceProjectAsync(
+  workspacePath: string,
+  maxFiles = 5000,
+  timeBudgetMs = 6000,
+  options?: AnalyzeWorkspaceOptions
+): Promise<ProjectAnalysis | null> {
+  if (!workspacePath || !existsSync(workspacePath) || isUnsafeWorkspaceRoot(workspacePath)) {
+    return null;
+  }
+  const signal = options?.signal;
+  if (signal?.aborted) return null;
+
+  const root = resolve(workspacePath);
+  const gitignore =
+    options?.respectGitignore === false ? null : createGitignoreMatcher(root);
+  const collected: Array<{ fullPath: string; relPosix: string }> = [];
+  let truncated = false;
+  const startedAt = performance.now();
+  const deadline = startedAt + timeBudgetMs;
+  let lastYield = startedAt;
+
+  const maybeYield = async (): Promise<boolean> => {
+    if (signal?.aborted) return false;
+    if (performance.now() - lastYield >= ASYNC_YIELD_BUDGET_MS) {
+      await yieldToEventLoop();
+      lastYield = performance.now();
+      if (signal?.aborted) return false;
+    }
+    return true;
+  };
+
+  // Iterative DFS directory traversal so we can yield cleanly mid-tree
+  const stack: Array<{ dirPath: string; depth: number }> = [{ dirPath: root, depth: 0 }];
+  while (stack.length > 0 && !truncated) {
+    if (performance.now() > deadline) {
+      truncated = true;
+      break;
+    }
+    const current = stack.pop()!;
+    if (current.depth > 12) continue;
+
+    let entries;
+    try {
+      entries = readdirSync(current.dirPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    const subDirs: Array<{ dirPath: string; depth: number }> = [];
+
+    for (const entry of entries) {
+      if (truncated || performance.now() > deadline) {
+        truncated = true;
+        break;
+      }
+      const full = join(current.dirPath, entry.name);
+      const relPosix = relative(root, full).replace(/\\/g, '/');
+      if (entry.isDirectory()) {
+        const lowerName = entry.name.toLowerCase();
+        if (
+          IGNORED_DIRS.has(entry.name) ||
+          lowerName === 'appdata' ||
+          lowerName === 'onedrive' ||
+          BUILD_ARTIFACT_DIRS.has(lowerName) ||
+          entry.name.startsWith('.') ||
+          (gitignore?.hasRules && gitignore.isIgnored(relPosix, true))
+        ) {
+          continue;
         }
-        const targetNode = nodeById.get(targetId);
-        if (targetNode && !targetNode.importedBy.includes(entry.node.id)) {
-          targetNode.importedBy.push(entry.node.id);
+        subDirs.push({ dirPath: full, depth: current.depth + 1 });
+      } else if (entry.isFile()) {
+        if (BINARY_EXTS.has(extname(entry.name).toLowerCase())) continue;
+        if (isBuildArtifactPath(full)) continue;
+        if (gitignore?.hasRules && gitignore.isIgnored(relPosix, false)) continue;
+        if (collected.length >= maxFiles) {
+          truncated = true;
+          break;
         }
-      } else if (!spec.startsWith('.')) {
-        const pkg = toExternalPackageName(spec, entry.node.language);
-        if (pkg && !pkg.startsWith('@/')) {
-          externalSet.add(pkg);
-        }
+        collected.push({ fullPath: full, relPosix });
       }
     }
 
-    entry.node.imports = Array.from(importSet);
-    entry.node.externalImports = Array.from(externalSet);
+    for (let i = subDirs.length - 1; i >= 0; i -= 1) {
+      stack.push(subDirs[i]!);
+    }
+
+    if (!(await maybeYield())) return null;
   }
 
-  const languages = Array.from(langTotals.entries())
-    .map(([language, stats]) => ({
-      language,
-      files: stats.files,
-      lines: stats.lines,
-    }))
-    .sort((a, b) => b.files - a.files || b.lines - a.lines);
+  const { relToNodeId, dirToGoFile } = buildLookupTables(collected);
+  const { rules: aliasRules, goModulePrefix } = loadProjectAliasRules(root);
+  const langTotals = new Map<string, { files: number; lines: number }>();
+  const rawNodes: Array<{
+    node: ProjectFileNode;
+    specifiers: string[];
+    relPosix: string;
+  }> = [];
 
-  return {
-    workspacePath: root,
-    totalFiles: rawNodes.length,
-    totalLines,
-    truncated,
-    languages,
-    nodes: rawNodes.map((r) => r.node),
-    edges,
-    generatedAt: Date.now(),
-  };
+  let totalLines = 0;
+  const readDeadline = performance.now() + Math.max(3000, timeBudgetMs);
+
+  for (const item of collected) {
+    if (performance.now() > readDeadline) {
+      truncated = true;
+      break;
+    }
+    const text = safeReadTextFile(item.fullPath);
+    if (text === null) {
+      if (!(await maybeYield())) return null;
+      continue;
+    }
+    options?.contentOutMap?.set(item.fullPath, text);
+
+    const lines = text.length === 0 ? 0 : text.split(/\r?\n/).length;
+    totalLines += lines;
+
+    const language = guessLanguageFromPath(item.fullPath);
+    const prevLang = langTotals.get(language) ?? { files: 0, lines: 0 };
+    langTotals.set(language, {
+      files: prevLang.files + 1,
+      lines: prevLang.lines + lines,
+    });
+
+    const relDir = posix.dirname(item.relPosix);
+    const name = item.fullPath.split(/[/\\]/).pop() ?? item.fullPath;
+    const specifiers = extractImportSpecifiers(text, language);
+
+    rawNodes.push({
+      relPosix: item.relPosix,
+      specifiers,
+      node: {
+        id: item.fullPath,
+        filePath: item.fullPath,
+        name,
+        dir: relDir === '.' ? '' : relDir,
+        language,
+        lines,
+        imports: [],
+        importedBy: [],
+        externalImports: [],
+      },
+    });
+
+    if (!(await maybeYield())) return null;
+  }
+
+  const nodeById = new Map<string, ProjectFileNode>();
+  for (const entry of rawNodes) {
+    nodeById.set(entry.node.id, entry.node);
+  }
+
+  const edges: Array<{ from: string; to: string }> = [];
+  const edgeSeen = new Set<string>();
+
+  for (const entry of rawNodes) {
+    linkNodeEdges(
+      entry,
+      aliasRules,
+      goModulePrefix,
+      dirToGoFile,
+      relToNodeId,
+      nodeById,
+      edgeSeen,
+      edges
+    );
+    if (!(await maybeYield())) return null;
+  }
+
+  return finalizeProjectAnalysis(root, truncated, langTotals, rawNodes, totalLines, edges);
 }

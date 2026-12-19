@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import {
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -9,6 +10,7 @@ import {
   History,
   Languages,
   LayoutGrid,
+  Loader2,
   MessageSquare,
   Minus,
   Monitor,
@@ -92,9 +94,13 @@ export function TitleBar() {
   const setXrayEnabled = useAppStore((s) => s.setXrayEnabled);
   const codeGuardOpen = useAppStore((s) => s.codeGuardOpen);
   const openCodeGuard = useAppStore((s) => s.openCodeGuard);
+  const reasoningFlowOpen = useAppStore((s) => s.reasoningFlowOpen);
+  const toggleReasoningFlow = useAppStore((s) => s.toggleReasoningFlow);
   const closeCodeGuard = useAppStore((s) => s.closeCodeGuard);
   const codeGuardFileIssues = useAppStore((s) => s.codeGuardFileIssues);
   const codeGuardReport = useAppStore((s) => s.codeGuardReport);
+  const codeGuardLoading = useAppStore((s) => s.codeGuardLoading);
+  const refreshWorkspaceBundle = useAppStore((s) => s.refreshWorkspaceBundle);
   const cliChatOpen = useAppStore((s) => s.cliChatOpen);
   const setCliChatOpen = useAppStore((s) => s.setCliChatOpen);
 
@@ -107,6 +113,7 @@ export function TitleBar() {
   const [loadingTurnsId, setLoadingTurnsId] = useState<string | null>(null);
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [gridMenuOpen, setGridMenuOpen] = useState(false);
+  const [hackerMenuOpen, setHackerMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [dockWindows, setDockWindows] = useState<DockableWindowInfo[]>([]);
   const [cliTools, setCliTools] = useState<CliToolStatus[]>([]);
@@ -118,6 +125,7 @@ export function TitleBar() {
   const projectSessionsRef = useRef<HTMLDivElement>(null);
   const agentMenuRef = useRef<HTMLDivElement>(null);
   const gridMenuRef = useRef<HTMLDivElement>(null);
+  const hackerMenuRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -151,6 +159,9 @@ export function TitleBar() {
       }
       if (gridMenuRef.current && !gridMenuRef.current.contains(e.target as Node)) {
         setGridMenuOpen(false);
+      }
+      if (hackerMenuRef.current && !hackerMenuRef.current.contains(e.target as Node)) {
+        setHackerMenuOpen(false);
       }
       if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
         setMoreMenuOpen(false);
@@ -275,17 +286,46 @@ export function TitleBar() {
 
   const handlePickFolder = async () => {
     setFolderMenuOpen(false);
-    await window.showcode?.pickWorkspaceFolder();
+    const chosen = await window.showcode?.pickWorkspaceFolder();
+    if (
+      chosen &&
+      workspacePath &&
+      chosen.toLowerCase() === workspacePath.toLowerCase() &&
+      !codeGuardReport &&
+      !codeGuardLoading &&
+      (settings.codeGuard?.enabled ?? true)
+    ) {
+      void refreshWorkspaceBundle();
+    }
   };
 
   const handleSelectRecentFolder = async (folderPath: string) => {
     setFolderMenuOpen(false);
     await window.showcode?.selectWorkspace(folderPath);
+    if (
+      workspacePath &&
+      folderPath.toLowerCase() === workspacePath.toLowerCase() &&
+      !codeGuardReport &&
+      !codeGuardLoading &&
+      (settings.codeGuard?.enabled ?? true)
+    ) {
+      void refreshWorkspaceBundle();
+    }
   };
 
   const handleReplayDemo = async () => {
+    const curSettings = useAppStore.getState().settings;
     resetSession();
+    if (curSettings.hackerMode.enabled && curSettings.hackerMode.layoutMode === 'cinema-stream') {
+      useAppStore.getState().startCinemaDemoTour();
+    }
     await window.showcode?.triggerDemo();
+    window.setTimeout(() => {
+      const state = useAppStore.getState();
+      if (state.workspacePath && !state.codeGuardLoading && !state.codeGuardReport) {
+        void state.refreshWorkspaceBundle();
+      }
+    }, 220);
   };
 
   const maskedWorkspace = workspacePath
@@ -521,7 +561,7 @@ export function TitleBar() {
               title={t('projectSessionsTooltip')}
             >
               <History className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-              <span className="hidden lg:inline">{t('projectSessionsBtn')}</span>
+              <span className="hidden min-[1720px]:inline">{t('projectSessionsBtn')}</span>
               <span
                 className="rounded-full px-1.5 py-0.2 font-mono text-[10px] font-bold"
                 style={{
@@ -760,7 +800,11 @@ export function TitleBar() {
               style={{ color: 'var(--text-primary)' }}
             >
               {activeSelectedSession
-                ? `${getAgentDisplayName(activeSelectedSession.agent)} · ${activeSelectedSession.workspaceName}`
+                ? `${getAgentDisplayName(activeSelectedSession.agent)} · ${
+                    !activeSelectedSession.workspacePath && activeSelectedSession.title?.trim()
+                      ? activeSelectedSession.title.trim()
+                      : activeSelectedSession.workspaceName
+                  }`
                 : maskedWorkspace
                   ? `${getAgentDisplayName(agentStatus.agent)} · ${maskedWorkspace.split(/[/\\]/).pop()}`
                   : t('noWorkspace')}
@@ -990,18 +1034,34 @@ export function TitleBar() {
                               }}
                               title={maskedFull}
                             >
-                              <div className="min-w-0 flex-1">
+                              <div className="min-w-0 flex-1 space-y-0.5">
                                 <div className="flex items-center gap-1.5">
                                   <span
-                                    dir="ltr"
-                                    className="truncate font-mono text-[11px] font-semibold"
+                                    dir={sess.workspacePath ? 'ltr' : 'auto'}
+                                    className={`truncate text-[11px] font-semibold ${
+                                      sess.workspacePath ? 'font-mono' : ''
+                                    }`}
                                     style={{ color: 'var(--text-primary)' }}
                                   >
-                                    {sess.workspaceName}
+                                    {!sess.workspacePath && sess.title?.trim()
+                                      ? sess.title.trim()
+                                      : sess.workspaceName}
                                   </span>
+                                  {!sess.workspacePath && (
+                                    <span
+                                      className="shrink-0 rounded border px-1 py-0.2 text-[9px] font-semibold"
+                                      style={{
+                                        borderColor: 'var(--border)',
+                                        backgroundColor: 'var(--bg-surface)',
+                                        color: 'var(--text-muted)',
+                                      }}
+                                    >
+                                      {t('sessionGeneralChatBadge')}
+                                    </span>
+                                  )}
                                   {sess.isLive && (
                                     <span
-                                      className="inline-flex items-center gap-1 rounded px-1 py-0.2 text-[9px] font-bold uppercase"
+                                      className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.2 text-[9px] font-bold uppercase"
                                       style={{
                                         backgroundColor: 'var(--accent-glow)',
                                         color: 'var(--edit-add)',
@@ -1017,6 +1077,15 @@ export function TitleBar() {
                                     </span>
                                   )}
                                 </div>
+                                {sess.workspacePath && sess.title?.trim() && (
+                                  <div
+                                    dir="auto"
+                                    className="truncate text-[10px]"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {sess.title.trim()}
+                                  </div>
+                                )}
                                 {maskedFull && (
                                   <div
                                     dir="ltr"
@@ -1057,18 +1126,36 @@ export function TitleBar() {
                     return (
                       <div key={proj.projectKey} className="space-y-1">
                         <div
-                          dir="ltr"
+                          dir={proj.workspacePath ? 'ltr' : 'auto'}
                           className="flex items-center justify-between gap-2 px-1.5 pt-1 text-[10px] font-bold"
                           style={{ color: 'var(--text-muted)' }}
                           title={maskedFull}
                         >
-                          <span className="flex items-center gap-1.5 truncate font-mono">
+                          <span
+                            className={`flex min-w-0 items-center gap-1.5 truncate ${
+                              proj.workspacePath ? 'font-mono' : ''
+                            }`}
+                          >
                             <FolderOpen
                               className="h-3 w-3 shrink-0"
                               style={{ color: 'var(--accent)' }}
                             />
-                            {proj.projectName}
+                            {!proj.workspacePath && proj.sessions[0]?.title?.trim()
+                              ? proj.sessions[0].title.trim()
+                              : proj.projectName}
                           </span>
+                          {!proj.workspacePath && (
+                            <span
+                              className="shrink-0 rounded border px-1 py-0.2 text-[9px] font-semibold"
+                              style={{
+                                borderColor: 'var(--border)',
+                                backgroundColor: 'var(--bg-surface)',
+                                color: 'var(--text-muted)',
+                              }}
+                            >
+                              {t('sessionGeneralChatBadge')}
+                            </span>
+                          )}
                         </div>
                         {proj.sessions.map((sess) => {
                           const isSelected = selectedSessionId === sess.id;
@@ -1090,30 +1177,41 @@ export function TitleBar() {
                                   : 'var(--border)',
                               }}
                             >
-                              <div className="flex min-w-0 items-center gap-1.5">
-                                <AgentLogo
-                                  agent={sess.agent}
-                                  className="h-3.5 w-3.5 shrink-0"
-                                />
-                                <span className="truncate font-semibold">
-                                  {getAgentDisplayName(sess.agent)}
-                                </span>
-                                {sess.isLive && (
-                                  <span
-                                    className="inline-flex items-center gap-1 rounded px-1 py-0.2 text-[9px] font-bold uppercase"
-                                    style={{
-                                      backgroundColor: 'var(--accent-glow)',
-                                      color: 'var(--edit-add)',
-                                    }}
-                                  >
-                                    <span
-                                      className="h-1.5 w-1.5 rounded-full live-dot-pulse"
-                                      style={{
-                                        backgroundColor: 'var(--edit-add)',
-                                      }}
-                                    />
-                                    {t('liveBadge')}
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <AgentLogo
+                                    agent={sess.agent}
+                                    className="h-3.5 w-3.5 shrink-0"
+                                  />
+                                  <span className="truncate font-semibold">
+                                    {getAgentDisplayName(sess.agent)}
                                   </span>
+                                  {sess.isLive && (
+                                    <span
+                                      className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.2 text-[9px] font-bold uppercase"
+                                      style={{
+                                        backgroundColor: 'var(--accent-glow)',
+                                        color: 'var(--edit-add)',
+                                      }}
+                                    >
+                                      <span
+                                        className="h-1.5 w-1.5 rounded-full live-dot-pulse"
+                                        style={{
+                                          backgroundColor: 'var(--edit-add)',
+                                        }}
+                                      />
+                                      {t('liveBadge')}
+                                    </span>
+                                  )}
+                                </div>
+                                {sess.title?.trim() && (
+                                  <div
+                                    dir="auto"
+                                    className="truncate text-[10px]"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {sess.title.trim()}
+                                  </div>
                                 )}
                               </div>
                               <div className="flex shrink-0 items-center gap-1.5 text-[10px]">
@@ -1222,7 +1320,7 @@ export function TitleBar() {
             ) : (
               <PanelLeft className="h-3.5 w-3.5 shrink-0" />
             )}
-            <span className="hidden 2xl:inline">
+            <span className="hidden min-[1720px]:inline">
               {guiSplitState.attached
                 ? guiSplitState.visible
                   ? t('agentBtnHide')
@@ -1568,7 +1666,7 @@ export function TitleBar() {
             }}
           >
             <Eye className="h-3 w-3 shrink-0" />
-            <span className="hidden xl:inline">{t('modeReview')}</span>
+            <span className="hidden min-[1440px]:inline">{t('modeReview')}</span>
           </button>
           <button
             type="button"
@@ -1582,7 +1680,7 @@ export function TitleBar() {
             }}
           >
             <Clapperboard className="h-3 w-3 shrink-0" />
-            <span className="hidden xl:inline">{t('modeCinematic')}</span>
+            <span className="hidden min-[1440px]:inline">{t('modeCinematic')}</span>
           </button>
           <button
             type="button"
@@ -1597,7 +1695,7 @@ export function TitleBar() {
             title={t('terminalGridTooltip')}
           >
             <LayoutGrid className="h-3 w-3 shrink-0" />
-            <span className="hidden xl:inline">{t('modeTerminalGrid')}</span>
+            <span className="hidden min-[1440px]:inline">{t('modeTerminalGrid')}</span>
           </button>
 
           {/* Quick Terminal Grid Layout Popover Trigger */}
@@ -1842,11 +1940,11 @@ export function TitleBar() {
           </div>
         </div>
 
-        {/* Global CLI AI Chat Panel Toggle (always visible icon on narrow, full label on xl+) */}
+        {/* Global CLI AI Chat Panel Toggle (always visible icon on narrow, full label at >=1720px) */}
         <button
           type="button"
           onClick={() => setCliChatOpen(!cliChatOpen)}
-          className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 xl:px-2 text-xs font-semibold transition-all"
+          className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 min-[1720px]:px-2 text-xs font-semibold transition-all"
           style={{
             backgroundColor: cliChatOpen ? 'var(--accent)' : 'var(--bg-elevated)',
             borderColor: cliChatOpen ? 'var(--accent)' : 'var(--border)',
@@ -1857,14 +1955,14 @@ export function TitleBar() {
           aria-label={t('cliChatToggleBtn')}
         >
           <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-          <span className="hidden xl:inline">{t('cliChatToggleBtn')}</span>
+          <span className="hidden min-[1720px]:inline">{t('cliChatToggleBtn')}</span>
         </button>
 
-        {/* Global Code X-Ray Toggle (icon on md+, full label on xl+, in More menu below md) */}
+        {/* Global Code X-Ray Toggle (icon on md+, full label at >=1720px, in More menu below md) */}
         <button
           type="button"
           onClick={() => setXrayEnabled(!xrayEnabled)}
-          className="hidden md:flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 xl:px-2 text-xs font-semibold transition-all"
+          className="hidden md:flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 min-[1720px]:px-2 text-xs font-semibold transition-all"
           style={{
             backgroundColor: xrayEnabled ? 'var(--accent)' : 'var(--bg-elevated)',
             borderColor: xrayEnabled ? 'var(--accent)' : 'var(--border)',
@@ -1875,7 +1973,7 @@ export function TitleBar() {
           aria-label={t('xrayToggleBtn')}
         >
           <ScanSearch className="h-3.5 w-3.5 shrink-0" />
-          <span className="hidden xl:inline">{t('xrayToggleBtn')}</span>
+          <span className="hidden min-[1720px]:inline">{t('xrayToggleBtn')}</span>
         </button>
 
         {/* Code Guard Quality Audit Toggle */}
@@ -1892,40 +1990,62 @@ export function TitleBar() {
             : Object.values(codeGuardFileIssues).some((list) =>
                 list.some((i) => i.severity === 'error')
               );
+          const isClean = !codeGuardLoading && codeGuardReport !== null && totalIssues === 0;
           return (
             <button
               type="button"
               onClick={() => (codeGuardOpen ? closeCodeGuard() : openCodeGuard())}
-              className="hidden md:flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 xl:px-2 text-xs font-semibold transition-all"
+              className="hidden md:flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 min-[1720px]:px-2 text-xs font-semibold transition-all"
               style={{
                 backgroundColor: codeGuardOpen ? 'var(--accent)' : 'var(--bg-elevated)',
-                borderColor: codeGuardOpen
+                borderColor: codeGuardOpen || codeGuardLoading
                   ? 'var(--accent)'
                   : totalIssues > 0
                     ? hasErrors
                       ? 'var(--edit-remove)'
                       : '#f59e0b'
-                    : 'var(--border)',
+                    : isClean
+                      ? 'var(--edit-add)'
+                      : 'var(--border)',
                 color: codeGuardOpen ? '#ffffff' : 'var(--text-secondary)',
-                boxShadow: codeGuardOpen ? '0 0 12px var(--accent-glow)' : 'none',
+                boxShadow: codeGuardOpen
+                  ? '0 0 12px var(--accent-glow)'
+                  : codeGuardLoading
+                    ? '0 0 10px var(--accent-glow)'
+                    : 'none',
               }}
-              title={t('codeGuardTooltip')}
+              title={
+                codeGuardLoading
+                  ? t('codeGuardScanningTooltip')
+                  : isClean
+                    ? t('codeGuardCleanTooltip')
+                    : t('codeGuardTooltip')
+              }
               aria-label={t('codeGuardBtn')}
             >
-              <ShieldCheck
-                className="h-3.5 w-3.5 shrink-0"
-                style={{
-                  color: codeGuardOpen
-                    ? '#ffffff'
-                    : hasErrors
-                      ? 'var(--edit-remove)'
-                      : totalIssues > 0
-                        ? '#f59e0b'
-                        : 'var(--accent)',
-                }}
-              />
-              <span className="hidden xl:inline">{t('codeGuardBtn')}</span>
-              {totalIssues > 0 && (
+              {codeGuardLoading ? (
+                <Loader2
+                  className="h-3.5 w-3.5 shrink-0 animate-spin"
+                  style={{ color: codeGuardOpen ? '#ffffff' : 'var(--accent)' }}
+                />
+              ) : (
+                <ShieldCheck
+                  className="h-3.5 w-3.5 shrink-0"
+                  style={{
+                    color: codeGuardOpen
+                      ? '#ffffff'
+                      : hasErrors
+                        ? 'var(--edit-remove)'
+                        : totalIssues > 0
+                          ? '#f59e0b'
+                          : isClean
+                            ? 'var(--edit-add)'
+                            : 'var(--accent)',
+                  }}
+                />
+              )}
+              <span className="hidden min-[1720px]:inline">{t('codeGuardBtn')}</span>
+              {!codeGuardLoading && totalIssues > 0 && (
                 <span
                   className="rounded-full px-1.5 py-0 font-mono text-[10px] font-bold"
                   style={{
@@ -1940,40 +2060,511 @@ export function TitleBar() {
                   {totalIssues}
                 </span>
               )}
+              {isClean && (
+                <span
+                  className="flex h-4 w-4 items-center justify-center rounded-full"
+                  style={{
+                    backgroundColor: codeGuardOpen
+                      ? 'rgba(255,255,255,0.22)'
+                      : 'var(--edit-add)',
+                    color: '#ffffff',
+                  }}
+                >
+                  <Check className="h-2.5 w-2.5" />
+                </span>
+              )}
             </button>
           );
         })()}
 
-        {/* Dedicated Hacker Mode Quick Toggle (icon on lg+, full label on xl+, in More menu below lg) */}
-        <button
-          type="button"
-          onClick={() => void toggleHackerMode()}
-          className="hidden lg:flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 xl:px-2 text-xs font-semibold transition-all"
-          style={{
-            backgroundColor: settings.hackerMode.enabled
-              ? 'var(--accent)'
-              : 'var(--bg-elevated)',
-            borderColor: settings.hackerMode.enabled
-              ? 'var(--accent)'
-              : 'var(--border)',
-            color: settings.hackerMode.enabled ? '#ffffff' : 'var(--text-secondary)',
-            boxShadow: settings.hackerMode.enabled
-              ? '0 0 12px var(--accent-glow)'
-              : 'none',
-          }}
-          title={t('hackerModeTooltip')}
-          aria-label={t('hackerModeBtn')}
-        >
-          <Zap className="h-3.5 w-3.5 shrink-0" />
-          <span className="hidden xl:inline">{t('hackerModeBtn')}</span>
-        </button>
+        {/* Optional Dedicated Reasoning Flow ("Agent Brain") Quick Toggle */}
+        {(settings.reasoningFlowToolbarButton ?? true) && (
+          <button
+            type="button"
+            onClick={toggleReasoningFlow}
+            className="hidden lg:flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 min-[1720px]:px-2 text-xs font-semibold transition-all"
+            style={{
+              backgroundColor: reasoningFlowOpen ? '#a855f7' : 'var(--bg-elevated)',
+              borderColor: reasoningFlowOpen ? '#a855f7' : 'var(--border)',
+              color: reasoningFlowOpen ? '#ffffff' : 'var(--text-secondary)',
+              boxShadow: reasoningFlowOpen ? '0 0 12px rgba(168, 85, 247, 0.45)' : 'none',
+            }}
+            title={t('reasoningFlowTooltip')}
+            aria-label={t('reasoningFlowBtn')}
+          >
+            <Brain className="h-3.5 w-3.5 shrink-0" style={{ color: reasoningFlowOpen ? '#ffffff' : '#a855f7' }} />
+            <span className="hidden min-[1720px]:inline">{t('reasoningFlowBtn')}</span>
+          </button>
+        )}
 
-        {/* Quick Theme Selector (inline on xl+) */}
-        <div className="relative hidden xl:block shrink-0" ref={menuRef}>
+        {/* Dedicated Hacker Mode Split Toggle + Dropdown Chevron (always visible outside More menu) */}
+        <div className="app-no-drag relative flex shrink-0 items-center" ref={hackerMenuRef}>
+          <button
+            type="button"
+            onClick={() => void toggleHackerMode()}
+            className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-s-md border px-1.5 min-[1720px]:px-2 text-xs font-semibold transition-all"
+            style={{
+              backgroundColor: settings.hackerMode.enabled
+                ? 'var(--accent)'
+                : 'var(--bg-elevated)',
+              borderColor: settings.hackerMode.enabled
+                ? 'var(--accent)'
+                : 'var(--border)',
+              color: settings.hackerMode.enabled ? '#ffffff' : 'var(--text-secondary)',
+              boxShadow: settings.hackerMode.enabled
+                ? '0 0 12px var(--accent-glow)'
+                : 'none',
+            }}
+            title={t('hackerModeTooltip')}
+            aria-label={t('hackerModeBtn')}
+          >
+            <Zap className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden min-[1720px]:inline">{t('hackerModeBtn')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setHackerMenuOpen((prev) => !prev)}
+            className="flex h-7 w-5 shrink-0 items-center justify-center rounded-e-md border border-s-0 transition-all hover:opacity-90"
+            style={{
+              backgroundColor: settings.hackerMode.enabled
+                ? 'var(--accent)'
+                : 'var(--bg-elevated)',
+              borderColor: settings.hackerMode.enabled
+                ? 'var(--accent)'
+                : 'var(--border)',
+              color: settings.hackerMode.enabled ? '#ffffff' : 'var(--text-secondary)',
+            }}
+            title={t('hackerLayoutLabel')}
+            aria-label={t('hackerLayoutLabel')}
+          >
+            <ChevronDown className="h-3 w-3" />
+          </button>
+
+          {hackerMenuOpen && (
+            <div
+              className="absolute end-0 top-9 z-50 w-64 space-y-2 rounded-xl border p-2.5 shadow-2xl"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => void toggleHackerMode()}
+                className="flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:opacity-90"
+                style={{
+                  backgroundColor: settings.hackerMode.enabled ? 'var(--bg-elevated)' : 'var(--bg-app)',
+                  borderColor: settings.hackerMode.enabled ? 'var(--accent)' : 'var(--border)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <span className="flex items-center gap-1.5">
+                  <Zap className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                  <span>{t('hackerModeBtn')}</span>
+                </span>
+                <span
+                  className="rounded px-1.5 py-0.5 text-[10px] font-bold"
+                  style={{
+                    backgroundColor: settings.hackerMode.enabled ? 'var(--accent)' : 'var(--bg-surface)',
+                    color: settings.hackerMode.enabled ? '#ffffff' : 'var(--text-muted)',
+                  }}
+                >
+                  {settings.hackerMode.enabled ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <div className="space-y-1">
+                <div className="text-[10px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+                  {t('hackerLayoutLabel')}
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      useAppStore.getState().stopCinemaDemoTour();
+                      void updateSettings({
+                        hackerMode: {
+                          ...settings.hackerMode,
+                          enabled: true,
+                          layoutMode: 'orbital',
+                        },
+                      });
+                    }}
+                    className="rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors"
+                    style={{
+                      backgroundColor:
+                        (settings.hackerMode.layoutMode ?? 'orbital') === 'orbital'
+                          ? 'var(--accent)'
+                          : 'var(--bg-app)',
+                      borderColor:
+                        (settings.hackerMode.layoutMode ?? 'orbital') === 'orbital'
+                          ? 'var(--accent)'
+                          : 'var(--border)',
+                      color:
+                        (settings.hackerMode.layoutMode ?? 'orbital') === 'orbital'
+                          ? '#ffffff'
+                          : 'var(--text-secondary)',
+                    }}
+                  >
+                    {t('hackerLayoutOrbital')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void updateSettings({
+                        hackerMode: {
+                          ...settings.hackerMode,
+                          enabled: true,
+                          layoutMode: 'cinema-stream',
+                        },
+                      });
+                    }}
+                    className="rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors"
+                    style={{
+                      backgroundColor:
+                        settings.hackerMode.layoutMode === 'cinema-stream'
+                          ? 'var(--accent)'
+                          : 'var(--bg-app)',
+                      borderColor:
+                        settings.hackerMode.layoutMode === 'cinema-stream'
+                          ? 'var(--accent)'
+                          : 'var(--border)',
+                      color:
+                        settings.hackerMode.layoutMode === 'cinema-stream'
+                          ? '#ffffff'
+                          : 'var(--text-secondary)',
+                    }}
+                  >
+                    {t('hackerLayoutCinema')}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 border-t pt-2" style={{ borderColor: 'var(--border)' }}>
+                <div className="grid grid-cols-2 gap-1">
+                  {(
+                    [
+                      { id: 'world-grid', label: t('cinemaStyleWorldGrid'), isRed: true },
+                      { id: 'path-flood', label: t('cinemaStylePathFlood'), isRed: false },
+                      { id: 'multi-wall', label: t('cinemaStyleMultiWall'), isRed: false },
+                      { id: 'vuln-matrix', label: t('cinemaStyleVulnMatrix'), isRed: false },
+                    ] as const
+                  ).map((item) => {
+                    const active =
+                      settings.hackerMode.layoutMode === 'cinema-stream' &&
+                      (settings.hackerMode.cinemaViewStyle ?? 'world-grid') === item.id;
+                    const accentHex = item.isRed ? '#ff4444' : '#34c47a';
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          useAppStore.getState().stopCinemaDemoTour();
+                          void updateSettings({
+                            hackerMode: {
+                              ...settings.hackerMode,
+                              enabled: true,
+                              layoutMode: 'cinema-stream',
+                              cinemaViewStyle: item.id,
+                            },
+                          });
+                        }}
+                        className="rounded-lg border px-1.5 py-1 text-[10px] font-semibold transition-colors"
+                        style={{
+                          backgroundColor: active
+                            ? item.isRed
+                              ? 'rgba(255, 51, 51, 0.22)'
+                              : 'rgba(45, 184, 108, 0.22)'
+                            : 'var(--bg-app)',
+                          borderColor: active ? accentHex : 'var(--border)',
+                          color: active ? accentHex : 'var(--text-secondary)',
+                        }}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateSettings({
+                      hackerMode: {
+                        ...settings.hackerMode,
+                        cinemaSyncTheme: !(settings.hackerMode.cinemaSyncTheme ?? true),
+                      },
+                    })
+                  }
+                  className="flex w-full items-center justify-between rounded-lg border px-2 py-1 text-[10px] font-semibold"
+                  style={{
+                    backgroundColor: (settings.hackerMode.cinemaSyncTheme ?? true)
+                      ? 'var(--accent-glow)'
+                      : 'var(--bg-app)',
+                    borderColor: (settings.hackerMode.cinemaSyncTheme ?? true)
+                      ? 'var(--accent)'
+                      : 'var(--border)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <span className="truncate">{t('cinemaSyncThemeLabel')}</span>
+                  <span
+                    className="ms-1.5 inline-block h-2 w-2 shrink-0 rounded-full"
+                    style={{
+                      backgroundColor: (settings.hackerMode.cinemaSyncTheme ?? true)
+                        ? 'var(--accent)'
+                        : 'var(--text-muted)',
+                    }}
+                  />
+                </button>
+
+                <div
+                  className="rounded-lg border px-2 py-1.5"
+                  style={{
+                    backgroundColor: 'var(--bg-app)',
+                    borderColor: 'var(--border)',
+                  }}
+                >
+                  <div className="mb-1 flex items-center justify-between text-[10px] font-semibold">
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      {t('cinemaScrollSpeedLabel')}
+                    </span>
+                    <span
+                      className="font-mono tabular-nums"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {Math.max(0.2, Math.min(8, settings.hackerMode.cinemaScrollSpeed ?? 1)).toFixed(1)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={8}
+                    step={0.2}
+                    value={Math.max(0.2, Math.min(8, settings.hackerMode.cinemaScrollSpeed ?? 1))}
+                    aria-label={t('cinemaScrollSpeedLabel')}
+                    onChange={(e) => {
+                      const nextSpeed = Number(e.target.value);
+                      if (!Number.isFinite(nextSpeed)) return;
+                      void updateSettings({
+                        hackerMode: {
+                          ...settings.hackerMode,
+                          cinemaScrollSpeed: Math.max(0.2, Math.min(8, Number(nextSpeed.toFixed(1)))),
+                        },
+                      });
+                    }}
+                    className="h-1.5 w-full cursor-pointer"
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                </div>
+
+                <div
+                  className="rounded-lg border px-2 py-1.5"
+                  style={{
+                    backgroundColor: 'var(--bg-app)',
+                    borderColor: 'var(--border)',
+                  }}
+                >
+                  <div className="mb-1 flex items-center justify-between text-[10px] font-semibold">
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      {t('cinemaAgentSpeedLabel')}
+                    </span>
+                    <span
+                      className="font-mono tabular-nums"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {Math.max(0.2, Math.min(4, settings.hackerMode.cinemaAgentSpeed ?? 1)).toFixed(1)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={4}
+                    step={0.2}
+                    value={Math.max(0.2, Math.min(4, settings.hackerMode.cinemaAgentSpeed ?? 1))}
+                    aria-label={t('cinemaAgentSpeedLabel')}
+                    onChange={(e) => {
+                      const nextSpeed = Number(e.target.value);
+                      if (!Number.isFinite(nextSpeed)) return;
+                      void updateSettings({
+                        hackerMode: {
+                          ...settings.hackerMode,
+                          cinemaAgentSpeed: Math.max(0.2, Math.min(4, Number(nextSpeed.toFixed(1)))),
+                        },
+                      });
+                    }}
+                    className="h-1.5 w-full cursor-pointer"
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-1 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void updateSettings({
+                        hackerMode: {
+                          ...settings.hackerMode,
+                          cinemaFlowMode: 'columns',
+                        },
+                      })
+                    }
+                    className="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor:
+                        (settings.hackerMode.cinemaFlowMode ?? 'columns') === 'columns'
+                          ? 'var(--bg-elevated)'
+                          : 'var(--bg-app)',
+                      borderColor:
+                        (settings.hackerMode.cinemaFlowMode ?? 'columns') === 'columns'
+                          ? 'var(--accent)'
+                          : 'var(--border)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    {t('cinemaFlowColumns')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void updateSettings({
+                        hackerMode: {
+                          ...settings.hackerMode,
+                          cinemaFlowMode: 'horizontal-wall',
+                        },
+                      })
+                    }
+                    className="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor:
+                        settings.hackerMode.cinemaFlowMode === 'horizontal-wall'
+                          ? 'var(--bg-elevated)'
+                          : 'var(--bg-app)',
+                      borderColor:
+                        settings.hackerMode.cinemaFlowMode === 'horizontal-wall'
+                          ? 'var(--accent)'
+                          : 'var(--border)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    {t('cinemaFlowHorizontal')}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void updateSettings({
+                        hackerMode: {
+                          ...settings.hackerMode,
+                          cinemaActiveMode: 'pin-top',
+                        },
+                      })
+                    }
+                    className="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor:
+                        (settings.hackerMode.cinemaActiveMode ?? 'pin-top') === 'pin-top'
+                          ? 'var(--bg-elevated)'
+                          : 'var(--bg-app)',
+                      borderColor:
+                        (settings.hackerMode.cinemaActiveMode ?? 'pin-top') === 'pin-top'
+                          ? 'var(--accent)'
+                          : 'var(--border)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    {t('cinemaActiveModePinTop')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void updateSettings({
+                        hackerMode: {
+                          ...settings.hackerMode,
+                          cinemaActiveMode: 'cycle-priority',
+                        },
+                      })
+                    }
+                    className="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor:
+                        settings.hackerMode.cinemaActiveMode === 'cycle-priority'
+                          ? 'var(--bg-elevated)'
+                          : 'var(--bg-app)',
+                      borderColor:
+                        settings.hackerMode.cinemaActiveMode === 'cycle-priority'
+                          ? 'var(--accent)'
+                          : 'var(--border)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    {t('cinemaActiveModeCycle')}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHackerMenuOpen(false);
+                    void (async () => {
+                      await updateSettings({
+                        hackerMode: {
+                          ...settings.hackerMode,
+                          enabled: true,
+                          layoutMode: 'cinema-stream',
+                        },
+                      });
+                      resetSession();
+                      useAppStore.getState().startCinemaDemoTour();
+                      await window.showcode?.triggerDemo();
+                      window.setTimeout(() => {
+                        const st = useAppStore.getState();
+                        if (st.workspacePath && !st.codeGuardLoading && !st.codeGuardReport) {
+                          void st.refreshWorkspaceBundle();
+                        }
+                      }, 220);
+                    })();
+                  }}
+                  className="mt-1 flex w-full items-center justify-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold hover:opacity-90"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--accent)',
+                    color: 'var(--accent)',
+                  }}
+                >
+                  <Play className="h-2.5 w-2.5" />
+                  <span>{t('cinemaDemoTourBtn')}</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setHackerMenuOpen(false);
+                  setSettingsOpen(true, 'hacker');
+                }}
+                className="flex w-full items-center justify-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-medium hover:opacity-90"
+                style={{
+                  backgroundColor: 'var(--bg-app)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <Settings className="h-3 w-3" />
+                <span>{t('cinemaSettingsBtn')}</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Quick Theme Selector (compact icon on lg+, full name at >=1720px) */}
+        <div className="relative hidden lg:block shrink-0" ref={menuRef}>
           <button
             type="button"
             onClick={() => setThemeMenuOpen((prev) => !prev)}
-            className="flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-xs transition-colors hover:opacity-90"
+            className="flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-1.5 min-[1720px]:px-2 text-xs transition-colors hover:opacity-90"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               borderColor: currentTheme.isHacker ? 'var(--accent)' : 'var(--border)',
@@ -1982,7 +2573,7 @@ export function TitleBar() {
             title={t('themeQuickTooltip')}
           >
             <Palette className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-            <span className="max-w-[110px] truncate">
+            <span className="hidden min-[1720px]:inline max-w-[110px] truncate">
               {language === 'ar' ? currentTheme.nameAr : currentTheme.nameEn}
             </span>
           </button>
@@ -2158,7 +2749,7 @@ export function TitleBar() {
               <button
                 type="button"
                 onClick={() => void toggleHackerMode()}
-                className="lg:hidden flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-90"
+                className="flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-90"
                 style={{
                   backgroundColor: settings.hackerMode.enabled
                     ? 'var(--bg-elevated)'
@@ -2183,6 +2774,51 @@ export function TitleBar() {
                   }}
                 >
                   {settings.hackerMode.enabled ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const isGreen = settings.theme === 'hacker-green';
+                  void updateSettings({
+                    theme: isGreen
+                      ? (settings.hackerMode.previousTheme ?? 'obsidian-dark')
+                      : 'hacker-green',
+                    hackerMode: {
+                      ...settings.hackerMode,
+                      previousTheme: isGreen ? null : settings.theme,
+                    },
+                  });
+                }}
+                className="flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:opacity-90"
+                style={{
+                  backgroundColor:
+                    settings.theme === 'hacker-green'
+                      ? 'var(--bg-elevated)'
+                      : 'var(--bg-app)',
+                  borderColor:
+                    settings.theme === 'hacker-green'
+                      ? 'var(--accent)'
+                      : 'var(--border)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <span className="flex items-center gap-2">
+                  <Palette className="h-3.5 w-3.5" style={{ color: '#34d37a' }} />
+                  <span>{t('hackerGreenThemeToggle')}</span>
+                </span>
+                <span
+                  className="rounded px-1.5 py-0.5 text-[10px] font-bold"
+                  style={{
+                    backgroundColor:
+                      settings.theme === 'hacker-green'
+                        ? '#34d37a'
+                        : 'var(--bg-surface)',
+                    color: settings.theme === 'hacker-green' ? '#041109' : 'var(--text-muted)',
+                  }}
+                >
+                  {settings.theme === 'hacker-green' ? 'ON' : 'OFF'}
                 </span>
               </button>
 

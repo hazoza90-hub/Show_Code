@@ -1,10 +1,13 @@
-import { basename, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import type { AgentKind, ShowCodeEventInput } from '../../../shared/types/events.ts';
 import { computeLineEdits } from '../../../shared/lib/diffEngine.ts';
 import type { FileSnapshotCache } from '../fileSnapshotCache.ts';
 import {
+  detectProjectRoot,
   guessLanguageFromPath,
+  isExternalDependencyOrCachePath,
   isInternalAgentPath,
+  isUnsafeWorkspaceRoot,
   safeReadTextFile,
 } from '../fileSnapshotCache.ts';
 
@@ -46,6 +49,42 @@ export function resolveToolPath(
     return resolve(rawPath);
   }
   return cwd ? resolve(cwd, rawPath) : resolve(rawPath);
+}
+
+/**
+ * Resolves a safe workspace root for a file path so status/telemetry events
+ * remain bound to the file's real project instead of inheriting another project.
+ */
+export function resolveWorkspaceForFile(filePath: string): string | undefined {
+  if (!filePath || isInternalAgentPath(filePath) || isExternalDependencyOrCachePath(filePath)) {
+    return undefined;
+  }
+  const detected = detectProjectRoot(filePath);
+  if (detected && !isUnsafeWorkspaceRoot(detected) && !isExternalDependencyOrCachePath(detected)) {
+    return resolve(detected);
+  }
+  const parentDir = dirname(resolve(filePath));
+  if (!isUnsafeWorkspaceRoot(parentDir) && !isExternalDependencyOrCachePath(parentDir)) {
+    return parentDir;
+  }
+  return undefined;
+}
+
+export function resolveSafeWorkspaceDir(dirPath?: string | null): string | undefined {
+  if (!dirPath) return undefined;
+  const resolved = resolve(dirPath);
+  if (isUnsafeWorkspaceRoot(resolved) || isExternalDependencyOrCachePath(resolved)) {
+    return undefined;
+  }
+  return detectedProjectOrDir(resolved);
+}
+
+function detectedProjectOrDir(resolvedDir: string): string {
+  const detected = detectProjectRoot(resolvedDir);
+  if (detected && !isUnsafeWorkspaceRoot(detected) && !isExternalDependencyOrCachePath(detected)) {
+    return resolve(detected);
+  }
+  return resolvedDir;
 }
 
 export function countLineDiff(

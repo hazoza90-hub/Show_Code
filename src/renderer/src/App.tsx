@@ -1,6 +1,135 @@
-import { useEffect, useRef } from 'react';
+import { Component, useEffect, useRef, type ReactNode } from 'react';
+import type { ShowCodeEvent } from '../../shared/types/events';
+import { splitHydratedRevealChunks } from './lib/sessionBatchPacer';
 import { useAppStore } from './store/useAppStore';
 import { AppShell } from './components/layout/AppShell';
+
+interface AppErrorBoundaryState {
+  error: Error | null;
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, AppErrorBoundaryState> {
+  state: AppErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): AppErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidCatch(error: Error): void {
+    console.error('[ShowCode] Uncaught renderer error:', error);
+  }
+
+  render(): ReactNode {
+    const { error } = this.state;
+    if (!error) return this.props.children;
+
+    const isAr = useAppStore.getState().settings.language === 'ar';
+    return (
+      <div
+        dir={isAr ? 'rtl' : 'ltr'}
+        style={{
+          display: 'flex',
+          minHeight: '100vh',
+          width: '100%',
+          alignItems: 'center',
+          justifyContent: 'center',
+          backgroundColor: '#0b0e14',
+          color: '#e6edf3',
+          padding: '24px',
+          fontFamily: 'system-ui, -apple-system, Segoe UI, sans-serif',
+        }}
+      >
+        <div
+          style={{
+            width: '100%',
+            maxWidth: '560px',
+            borderRadius: '14px',
+            border: '1px solid #30363d',
+            backgroundColor: '#161b22',
+            padding: '24px',
+            boxShadow: '0 20px 50px rgba(0, 0, 0, 0.5)',
+          }}
+        >
+          <h1
+            style={{
+              margin: '0 0 10px',
+              fontSize: '18px',
+              fontWeight: 700,
+              color: '#f87171',
+            }}
+          >
+            {isAr ? 'حدث خطأ غير متوقع في الواجهة' : 'Unexpected UI Error'}
+          </h1>
+          <p
+            style={{
+              margin: '0 0 14px',
+              fontSize: '13px',
+              lineHeight: 1.6,
+              color: '#9ca3af',
+            }}
+          >
+            {isAr
+              ? 'تم إيقاف عرض الشاشة لحماية التطبيق من الانهيار. يمكنك إعادة المحاولة أو إعادة تحميل النافذة.'
+              : 'Rendering was stopped to prevent a blank screen. You can retry or reload the window.'}
+          </p>
+          <pre
+            style={{
+              margin: '0 0 18px',
+              maxHeight: '180px',
+              overflow: 'auto',
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              borderRadius: '8px',
+              border: '1px solid #30363d',
+              backgroundColor: '#0b0e14',
+              padding: '12px',
+              fontSize: '12px',
+              fontFamily: 'Consolas, monospace',
+              color: '#fca5a5',
+              userSelect: 'text',
+            }}
+          >
+            {error.message || String(error)}
+          </pre>
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              style={{
+                borderRadius: '8px',
+                border: 'none',
+                backgroundColor: '#3b82f6',
+                color: '#ffffff',
+                padding: '8px 16px',
+                fontSize: '13px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              {isAr ? 'إعادة تحميل' : 'Reload'}
+            </button>
+            <button
+              type="button"
+              onClick={() => this.setState({ error: null })}
+              style={{
+                borderRadius: '8px',
+                border: '1px solid #30363d',
+                backgroundColor: '#21262d',
+                color: '#e6edf3',
+                padding: '8px 16px',
+                fontSize: '13px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              {isAr ? 'إعادة المحاولة' : 'Try Again'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
 
 export function App() {
   const hydrateSettings = useAppStore((s) => s.hydrateSettings);
@@ -14,12 +143,14 @@ export function App() {
   const refreshWorkspaceSessions = useAppStore((s) => s.refreshWorkspaceSessions);
   const setLoadedSessionMeta = useAppStore((s) => s.setLoadedSessionMeta);
   const handleCliChatEvent = useAppStore((s) => s.handleCliChatEvent);
+  const handleDeepCheckInstallEvent = useAppStore((s) => s.handleDeepCheckInstallEvent);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const workspacePath = useAppStore((s) => s.workspacePath);
   const fileChanges = useAppStore((s) => s.fileChanges);
   const diffCounterScope = useAppStore((s) => s.diffCounterScope);
   const setGitDiffStats = useAppStore((s) => s.setGitDiffStats);
   const refreshProjectAnalysis = useAppStore((s) => s.refreshProjectAnalysis);
+  const refreshWorkspaceBundle = useAppStore((s) => s.refreshWorkspaceBundle);
   const projectSwitchNotice = useAppStore((s) => s.projectSwitchNotice);
   const dismissProjectSwitchNotice = useAppStore(
     (s) => s.dismissProjectSwitchNotice
@@ -71,8 +202,51 @@ export function App() {
       handleCliChatEvent(evt);
     });
 
+    const unsubDeepInstall =
+      api.onDeepCheckInstallEvent?.((evt) => {
+        handleDeepCheckInstallEvent(evt);
+      }) ?? (() => {});
+
+    const unsubBgOpen =
+      api.onBackgroundOpenProject?.((payload) => {
+        if (!mounted || !payload?.workspacePath) return;
+        void useAppStore
+          .getState()
+          .openProjectFromBackground(payload.workspacePath, payload.agent);
+      }) ?? (() => {});
+
     let pendingEvents: Parameters<typeof ingestEventsBatch>[0] = [];
     let flushTimerId: number | null = null;
+    let revealQueue: ShowCodeEvent[][] = [];
+    let revealRafId: number | null = null;
+    let lastRevealAt = 0;
+    const REVEAL_STEP_INTERVAL_MS = 32;
+
+    const cancelProgressiveReveal = () => {
+      if (revealRafId !== null) {
+        window.cancelAnimationFrame(revealRafId);
+        revealRafId = null;
+      }
+      revealQueue = [];
+      lastRevealAt = 0;
+    };
+
+    const tickProgressiveReveal = (now: number) => {
+      revealRafId = null;
+      if (!mounted || revealQueue.length === 0) return;
+      if (now - lastRevealAt >= REVEAL_STEP_INTERVAL_MS) {
+        const nextChunk = revealQueue.shift();
+        if (nextChunk && nextChunk.length > 0) {
+          ingestEventsBatch(nextChunk);
+        }
+        // Record timestamp AFTER commit so the next chunk keeps a steady gap and never dumps back-to-back
+        lastRevealAt = performance.now();
+      }
+      if (revealQueue.length > 0) {
+        revealRafId = window.requestAnimationFrame(tickProgressiveReveal);
+      }
+    };
+
     const flushEvents = () => {
       if (flushTimerId !== null) {
         window.clearTimeout(flushTimerId);
@@ -85,6 +259,9 @@ export function App() {
     };
 
     const unsubEvents = api.onEvent((event) => {
+      if (event.type === 'workspace:detected' && !event.files) {
+        cancelProgressiveReveal();
+      }
       pendingEvents.push(event);
       if (pendingEvents.length >= 40) {
         flushEvents();
@@ -93,8 +270,33 @@ export function App() {
       }
     });
 
+    const unsubEventBatch =
+      api.onEventBatch?.((batch) => {
+        flushEvents();
+        cancelProgressiveReveal();
+        if (batch.length === 0) return;
+
+        const revealMode =
+          useAppStore.getState().settings.sessionLoadRevealMode ?? 'progressive';
+        if (revealMode === 'instant' || batch.length <= 12 || !batch[0]?.hydrated) {
+          ingestEventsBatch(batch);
+          return;
+        }
+
+        const chunks = splitHydratedRevealChunks(batch, 8);
+        if (chunks.length === 0) return;
+        const firstChunk = chunks[0]!;
+        ingestEventsBatch(firstChunk);
+        if (chunks.length > 1) {
+          revealQueue = chunks.slice(1);
+          lastRevealAt = performance.now();
+          revealRafId = window.requestAnimationFrame(tickProgressiveReveal);
+        }
+      }) ?? (() => {});
+
     return () => {
       mounted = false;
+      cancelProgressiveReveal();
       if (flushTimerId !== null) {
         window.clearTimeout(flushTimerId);
         flushTimerId = null;
@@ -105,7 +307,10 @@ export function App() {
       unsubSessions();
       unsubHistoryLoaded();
       unsubCliChat();
+      unsubDeepInstall();
+      unsubBgOpen();
       unsubEvents();
+      unsubEventBatch();
     };
   }, [
     hydrateSettings,
@@ -114,6 +319,7 @@ export function App() {
     setDiscoveredSessions,
     setLoadedSessionMeta,
     handleCliChatEvent,
+    handleDeepCheckInstallEvent,
     setIsMaximized,
   ]);
 
@@ -151,15 +357,20 @@ export function App() {
     });
   }, [settingsLoaded, settings.agentDock, openCliAgent, setGuiSplitState]);
 
-  // Refresh project-scoped session list & static dependency analysis when workspace or sessions change
+  // Refresh project-scoped session list & run ONE single-pass background Worker scan for graph + Code Guard
   useEffect(() => {
     if (!workspacePath) {
       void refreshWorkspaceSessions(null);
       return;
     }
-    void refreshProjectAnalysis();
+    const cg = useAppStore.getState().settings.codeGuard;
+    if ((cg?.enabled ?? true) && (cg?.autoScanOnOpen ?? true)) {
+      void refreshWorkspaceBundle();
+    } else if (!useAppStore.getState().projectAnalysis && !useAppStore.getState().projectAnalysisLoading) {
+      void refreshProjectAnalysis();
+    }
     void refreshWorkspaceSessions(workspacePath);
-  }, [workspacePath, refreshProjectAnalysis, refreshWorkspaceSessions]);
+  }, [workspacePath, refreshWorkspaceBundle, refreshProjectAnalysis, refreshWorkspaceSessions]);
 
   useEffect(() => {
     if (!workspacePath) return;
@@ -249,5 +460,9 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [setSettingsOpen, toggleHackerMode, updateSettings]);
 
-  return <AppShell />;
+  return (
+    <AppErrorBoundary>
+      <AppShell />
+    </AppErrorBoundary>
+  );
 }

@@ -13,7 +13,10 @@ import {
 import { useAppStore } from '../../store/useAppStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { TitleBar } from './TitleBar';
-import { HackerCascadeBar, HackerOverlay } from './HackerOverlay';
+import { HackerBackgroundStream, HackerCascadeBar, HackerOverlay } from './HackerOverlay';
+import { HackerOpsDeck, HackerTransferHud } from './HackerOperationsDeck';
+import { OrbitalHackerView } from './OrbitalHackerView';
+import { CinemaStreamView } from './CinemaStreamView';
 import { AgentDockPanel } from '../panels/AgentDockPanel';
 import { CliChatPanel } from '../panels/CliChatPanel';
 import { Sidebar } from '../panels/Sidebar';
@@ -24,7 +27,9 @@ import { TabBar } from '../editor/TabBar';
 import { CodeViewport } from '../editor/CodeViewport';
 import { TerminalGridView } from '../editor/TerminalGridView';
 import { ProjectGraphView } from '../review/ProjectGraphView';
+import { RobotSwarmLayer } from '../editor/RobotSwarmLayer';
 import { CodeGuardView } from '../review/CodeGuardView';
+import { ReasoningFlowView } from '../review/ReasoningFlowView';
 import { SettingsModal } from '../settings/SettingsModal';
 import { AgentLogo, getAgentDisplayName } from '../common/AgentLogo';
 import { maskPath } from '../../lib/privacyMask';
@@ -36,6 +41,8 @@ interface PanelSizes {
   sidebarWidth: number;
   cliChatWidth: number;
   cliChatHeight: number;
+  reasoningWidth: number;
+  reasoningHeight: number;
 }
 
 const DEFAULT_PANEL_SIZES: PanelSizes = {
@@ -43,6 +50,8 @@ const DEFAULT_PANEL_SIZES: PanelSizes = {
   sidebarWidth: 256,
   cliChatWidth: 320,
   cliChatHeight: 240,
+  reasoningWidth: 380,
+  reasoningHeight: 280,
 };
 
 function clampNumber(val: number, min: number, max: number, fallback: number): number {
@@ -56,6 +65,8 @@ function clampPanelSizes(raw: Partial<PanelSizes>): PanelSizes {
     sidebarWidth: clampNumber(raw.sidebarWidth ?? DEFAULT_PANEL_SIZES.sidebarWidth, 200, 440, DEFAULT_PANEL_SIZES.sidebarWidth),
     cliChatWidth: clampNumber(raw.cliChatWidth ?? DEFAULT_PANEL_SIZES.cliChatWidth, 250, 640, DEFAULT_PANEL_SIZES.cliChatWidth),
     cliChatHeight: clampNumber(raw.cliChatHeight ?? DEFAULT_PANEL_SIZES.cliChatHeight, 150, 480, DEFAULT_PANEL_SIZES.cliChatHeight),
+    reasoningWidth: clampNumber(raw.reasoningWidth ?? DEFAULT_PANEL_SIZES.reasoningWidth, 260, 720, DEFAULT_PANEL_SIZES.reasoningWidth),
+    reasoningHeight: clampNumber(raw.reasoningHeight ?? DEFAULT_PANEL_SIZES.reasoningHeight, 150, 540, DEFAULT_PANEL_SIZES.reasoningHeight),
   };
 }
 
@@ -148,10 +159,24 @@ export function AppShell() {
   const { t, isRtl } = useTranslation();
   const settings = useAppStore((s) => s.settings);
   const agentStatus = useAppStore((s) => s.agentStatus);
-  const tabs = useAppStore((s) => s.tabs);
-  const stats = useAppStore((s) => s.stats);
+  const busySplitIdsKey = useAppStore((s) => {
+    if (
+      s.settings.displayMode === 'terminal-grid' ||
+      s.settings.parallelMode !== 'multi-pane'
+    ) {
+      return '';
+    }
+    const ids: string[] = [];
+    for (const t of s.tabs) {
+      if (t.animationQueue.length > 0) ids.push(t.id);
+    }
+    return ids.length >= 2 ? ids.join('\0') : '';
+  });
+  const filesTouched = useAppStore((s) => s.stats.filesTouched);
   const projectGraphOpen = useAppStore((s) => s.projectGraphOpen);
   const codeGuardOpen = useAppStore((s) => s.codeGuardOpen);
+  const reasoningFlowOpen = useAppStore((s) => s.reasoningFlowOpen);
+  const reasoningFlowPosition = settings.reasoningFlowPosition ?? 'fullscreen';
   const openCodeGuard = useAppStore((s) => s.openCodeGuard);
   const codeGuardLiveAlert = useAppStore((s) => s.codeGuardLiveAlert);
   const dismissCodeGuardLiveAlert = useAppStore((s) => s.dismissCodeGuardLiveAlert);
@@ -218,7 +243,7 @@ export function AppShell() {
 
   const defaultActivitySide: 'left' | 'right' = isRtl ? 'left' : 'right';
   const defaultSidebarSide: 'left' | 'right' = isRtl ? 'right' : 'left';
-  const showActivitySidebar = isReview || opsLayout;
+  const showActivitySidebar = settings.panels.timeline || settings.panels.statusCard;
   const showExplorerSidebar = isReview && settings.panels.fileTree;
   const cliChatSide =
     cliChatOpen && settings.cliChatPosition !== 'bottom'
@@ -230,15 +255,14 @@ export function AppShell() {
         ? 'right'
         : 'left'
       : defaultActivitySide;
-  const busyTabs = tabs.filter((tab) => tab.animationQueue.length > 0);
   const wantsAutoSplit =
     !isTerminalGrid &&
     settings.parallelMode === 'multi-pane' &&
-    busyTabs.length >= 2;
+    busySplitIdsKey.length > 0;
   const [stableAutoSplit, setStableAutoSplit] = useState(wantsAutoSplit);
   const stableSplitIdsRef = useRef<string[]>([]);
-  if (busyTabs.length >= 2) {
-    stableSplitIdsRef.current = busyTabs.map((tab) => tab.id);
+  if (busySplitIdsKey.length > 0) {
+    stableSplitIdsRef.current = busySplitIdsKey.split('\0');
   }
 
   useEffect(() => {
@@ -289,6 +313,8 @@ export function AppShell() {
       }}
     >
       <TitleBar />
+      <HackerTransferHud />
+      <HackerOpsDeck />
 
       {codeGuardLiveAlert && (
         <div
@@ -498,7 +524,7 @@ export function AppShell() {
                     >
                       <PanelLeftOpen className="h-3.5 w-3.5" />
                     </button>
-                    {stats.filesTouched > 0 && (
+                    {filesTouched > 0 && (
                       <span
                         className="rounded-full px-1 py-0.5 font-mono text-[9px] font-bold"
                         style={{
@@ -506,7 +532,7 @@ export function AppShell() {
                           color: '#ffffff',
                         }}
                       >
-                        {stats.filesTouched}
+                        {filesTouched}
                       </span>
                     )}
                   </div>
@@ -574,9 +600,10 @@ export function AppShell() {
           {/* Center Editor & Terminal + Optional Bottom CLI Chat */}
           <div
             dir={isRtl ? 'rtl' : 'ltr'}
-            className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+            className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
           >
-            <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            <HackerBackgroundStream />
+            <main className="relative z-10 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             {/* Project Switched Banner */}
             {projectSwitchNotice && (
               <div
@@ -825,6 +852,14 @@ export function AppShell() {
             )}
             {codeGuardOpen ? (
               <CodeGuardView />
+            ) : reasoningFlowOpen && reasoningFlowPosition === 'fullscreen' ? (
+              <ReasoningFlowView layout="fullscreen" />
+            ) : settings.hackerMode.enabled ? (
+              settings.hackerMode.layoutMode === 'cinema-stream' ? (
+                <CinemaStreamView />
+              ) : (
+                <OrbitalHackerView />
+              )
             ) : isTerminalGrid ? (
               <TerminalGridView />
             ) : (
@@ -833,8 +868,8 @@ export function AppShell() {
                   <TerminalGridView
                     forceHideShellTile
                     overrideTabIds={
-                      busyTabs.length > 0
-                        ? busyTabs.map((tab) => tab.id)
+                      busySplitIdsKey.length > 0
+                        ? busySplitIdsKey.split('\0')
                         : stableSplitIdsRef.current
                     }
                   />
@@ -856,10 +891,11 @@ export function AppShell() {
               </>
             )}
 
-            {((isTerminalGrid && !settings.terminalGrid.includeTerminalPane) ||
-              (!isTerminalGrid && (opsLayout || (isReview && settings.panels.terminal)))) && (
-              <TerminalDrawer />
-            )}
+            {!settings.hackerMode.enabled &&
+              ((isTerminalGrid && !settings.terminalGrid.includeTerminalPane) ||
+                (!isTerminalGrid && (opsLayout || (isReview && settings.panels.terminal)))) && (
+                <TerminalDrawer />
+              )}
 
             {/* Cinematic Mode Floating Agent Pill */}
             {!isReview && !isTerminalGrid && !opsLayout && (
@@ -887,6 +923,18 @@ export function AppShell() {
             )}
             </main>
 
+            {reasoningFlowOpen && reasoningFlowPosition === 'bottom' && (
+              <>
+                <ResizeHandle
+                  axis="vertical"
+                  onResizeDelta={(dy) => updatePanelSize('reasoningHeight', -dy)}
+                  onReset={() => resetPanelSize('reasoningHeight')}
+                  tooltip={t('panelResizeTooltip')}
+                />
+                <ReasoningFlowView layout="bottom" sizePx={panelSizes.reasoningHeight} />
+              </>
+            )}
+
             {cliChatOpen && settings.cliChatPosition === 'bottom' && (
               <>
                 <ResizeHandle
@@ -902,6 +950,18 @@ export function AppShell() {
               </>
             )}
           </div>
+
+          {reasoningFlowOpen && reasoningFlowPosition === 'side' && (
+            <>
+              <ResizeHandle
+                axis="horizontal"
+                onResizeDelta={(dx) => updatePanelSize('reasoningWidth', -dx)}
+                onReset={() => resetPanelSize('reasoningWidth')}
+                tooltip={t('panelResizeTooltip')}
+              />
+              <ReasoningFlowView layout="side" sizePx={panelSizes.reasoningWidth} />
+            </>
+          )}
 
           {/* Physical Right Docked Panels */}
           {showActivitySidebar && activitySide === 'right' && (
@@ -979,7 +1039,7 @@ export function AppShell() {
                     >
                       <PanelLeftOpen className="h-3.5 w-3.5" />
                     </button>
-                    {stats.filesTouched > 0 && (
+                    {filesTouched > 0 && (
                       <span
                         className="rounded-full px-1 py-0.5 font-mono text-[9px] font-bold"
                         style={{
@@ -987,7 +1047,7 @@ export function AppShell() {
                           color: '#ffffff',
                         }}
                       >
-                        {stats.filesTouched}
+                        {filesTouched}
                       </span>
                     )}
                   </div>
@@ -1026,6 +1086,10 @@ export function AppShell() {
       </div>
 
       <SettingsModal />
+      {reasoningFlowOpen && reasoningFlowPosition === 'floating' && (
+        <ReasoningFlowView layout="floating" />
+      )}
+      <RobotSwarmLayer />
     </div>
   );
 }

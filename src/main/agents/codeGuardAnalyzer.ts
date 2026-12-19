@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { basename, join, relative, resolve } from 'node:path';
 import type {
   CodeGuardCategory,
@@ -7,14 +8,34 @@ import type {
   CodeGuardSeverity,
   ProjectAnalysis,
 } from '../../shared/types/ipc.ts';
-import type { CodeGuardRuleId, CodeGuardSettings } from '../../shared/types/settings.ts';
+import type {
+  CodeGuardIgnoredEntry,
+  CodeGuardRuleId,
+  CodeGuardSettings,
+} from '../../shared/types/settings.ts';
+import {
+  detectBrokenLocalImports,
+  detectHallucinatedDependencies,
+  detectReactHooksViolations,
+  detectSilentTestSkips,
+  isTestFilePath,
+} from './codeGuardAiRules.ts';
+import {
+  detectDuplicateCodeBlocks,
+  detectMissingCleanup,
+  detectSqlInjectionConcat,
+  detectUnsafeHtmlInjection,
+} from './codeGuardBatch2Rules.ts';
 import { DEFAULT_SETTINGS } from '../../shared/constants/defaults.ts';
 import {
   guessLanguageFromPath,
   isUnsafeWorkspaceRoot,
   safeReadTextFile,
 } from './fileSnapshotCache.ts';
-import { analyzeWorkspaceProject } from './projectAnalyzer.ts';
+import {
+  analyzeWorkspaceProject,
+  analyzeWorkspaceProjectAsync,
+} from './projectAnalyzer.ts';
 
 export const PROJECT_RULES_FILENAME = '.showcode-rules.json';
 
@@ -27,6 +48,14 @@ const ALL_RULE_IDS = new Set<CodeGuardRuleId>([
   'ai-placeholder',
   'type-safety-bypass',
   'debug-leftover',
+  'hallucinated-dependency',
+  'react-hooks-violation',
+  'broken-local-import',
+  'silent-test-skip',
+  'missing-cleanup',
+  'sql-injection-concat',
+  'unsafe-html-injection',
+  'duplicate-code-block',
   'max-file-lines',
   'max-function-lines',
   'max-nesting-depth',
@@ -38,6 +67,7 @@ const ALL_RULE_IDS = new Set<CodeGuardRuleId>([
   'missing-lockfile',
   'missing-tests',
   'orphan-file',
+  'deep-check',
 ]);
 
 const CODE_EXTENSIONS_LANGS = new Set([
@@ -55,6 +85,22 @@ const CODE_EXTENSIONS_LANGS = new Set([
   'php',
   'swift',
   'ruby',
+]);
+
+const GENERIC_DEMO_USERS = new Set([
+  'dev',
+  'user',
+  'username',
+  'alice',
+  'bob',
+  'test',
+  'demo',
+  'example',
+  'yourname',
+  'your_name',
+  'me',
+  'name',
+  'someone',
 ]);
 
 const NON_COMMENT_PATH_REGEX =
@@ -94,6 +140,14 @@ function normalizeConfig(
   );
   return {
     enabled: typeof merged.enabled === 'boolean' ? merged.enabled : base.enabled,
+    autoScanOnOpen:
+      typeof merged.autoScanOnOpen === 'boolean'
+        ? merged.autoScanOnOpen
+        : base.autoScanOnOpen,
+    respectGitignore:
+      typeof merged.respectGitignore === 'boolean'
+        ? merged.respectGitignore
+        : base.respectGitignore,
     liveScanEnabled:
       typeof merged.liveScanEnabled === 'boolean'
         ? merged.liveScanEnabled
@@ -111,8 +165,45 @@ function normalizeConfig(
     maxNestingDepth: clampNum(merged.maxNestingDepth, base.maxNestingDepth, 2, 15),
     maxParameters: clampNum(merged.maxParameters, base.maxParameters, 2, 20),
     maxFanOut: clampNum(merged.maxFanOut, base.maxFanOut, 3, 100),
+    maxDuplicateLines: clampNum(merged.maxDuplicateLines, base.maxDuplicateLines, 10, 200),
     disabledRules,
   };
+}
+
+function normalizeIgnoredIssues(raw: unknown): CodeGuardIgnoredEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CodeGuardIgnoredEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as { ruleId?: unknown; relativePath?: unknown };
+    if (
+      typeof obj.ruleId !== 'string' ||
+      !ALL_RULE_IDS.has(obj.ruleId as CodeGuardRuleId) ||
+      typeof obj.relativePath !== 'string'
+    ) {
+      continue;
+    }
+    const rel = obj.relativePath.replace(/\\/g, '/').trim();
+    if (!rel) continue;
+    const key = `${obj.ruleId}|${rel.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ruleId: obj.ruleId as CodeGuardRuleId, relativePath: rel });
+  }
+  return out;
+}
+
+function isIssueIgnored(
+  ruleId: CodeGuardRuleId,
+  relativePath: string,
+  ignoredIssues: CodeGuardIgnoredEntry[]
+): boolean {
+  if (ignoredIssues.length === 0) return false;
+  const relNorm = relativePath.replace(/\\/g, '/').trim().toLowerCase();
+  return ignoredIssues.some(
+    (entry) => entry.ruleId === ruleId && entry.relativePath.toLowerCase() === relNorm
+  );
 }
 
 export function loadEffectiveCodeGuardConfig(
@@ -122,29 +213,118 @@ export function loadEffectiveCodeGuardConfig(
   config: CodeGuardSettings;
   hasProjectRulesFile: boolean;
   projectRulesPath: string;
+  ignoredIssues: CodeGuardIgnoredEntry[];
 } {
   const base = normalizeConfig(DEFAULT_SETTINGS.codeGuard, baseSettings);
   if (!workspacePath || isUnsafeWorkspaceRoot(workspacePath)) {
-    return { config: base, hasProjectRulesFile: false, projectRulesPath: '' };
+    return { config: base, hasProjectRulesFile: false, projectRulesPath: '', ignoredIssues: [] };
   }
   const resolvedRoot = resolve(workspacePath);
   const rulesPath = join(resolvedRoot, PROJECT_RULES_FILENAME);
   if (!existsSync(rulesPath)) {
-    return { config: base, hasProjectRulesFile: false, projectRulesPath: rulesPath };
+    return {
+      config: base,
+      hasProjectRulesFile: false,
+      projectRulesPath: rulesPath,
+      ignoredIssues: [],
+    };
   }
   try {
     const raw = readFileSync(rulesPath, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<CodeGuardSettings>;
+    const parsed = JSON.parse(raw) as Partial<CodeGuardSettings> & {
+      ignoredIssues?: unknown;
+    };
     if (!parsed || typeof parsed !== 'object') {
-      return { config: base, hasProjectRulesFile: false, projectRulesPath: rulesPath };
+      return {
+        config: base,
+        hasProjectRulesFile: false,
+        projectRulesPath: rulesPath,
+        ignoredIssues: [],
+      };
     }
     return {
       config: normalizeConfig(base, parsed),
       hasProjectRulesFile: true,
       projectRulesPath: rulesPath,
+      ignoredIssues: normalizeIgnoredIssues(parsed.ignoredIssues),
     };
   } catch {
-    return { config: base, hasProjectRulesFile: false, projectRulesPath: rulesPath };
+    return {
+      config: base,
+      hasProjectRulesFile: false,
+      projectRulesPath: rulesPath,
+      ignoredIssues: [],
+    };
+  }
+}
+
+export function ignoreCodeGuardIssue(
+  workspacePath: string,
+  ruleId: CodeGuardRuleId,
+  relativePath: string,
+  baseSettings: CodeGuardSettings = DEFAULT_SETTINGS.codeGuard
+): { ok: boolean; filePath: string; message: string } {
+  if (!workspacePath || isUnsafeWorkspaceRoot(workspacePath) || !existsSync(workspacePath)) {
+    return { ok: false, filePath: '', message: 'Invalid workspace directory.' };
+  }
+  if (!ALL_RULE_IDS.has(ruleId)) {
+    return { ok: false, filePath: '', message: 'Unknown rule ID.' };
+  }
+  const normRel = relativePath.replace(/\\/g, '/').trim();
+  if (!normRel) {
+    return { ok: false, filePath: '', message: 'Invalid relative path.' };
+  }
+  const initRes = initProjectRulesFile(workspacePath, baseSettings);
+  if (!initRes.ok) {
+    return { ok: false, filePath: '', message: initRes.message };
+  }
+  const rulesPath = initRes.filePath;
+  try {
+    const parsed = JSON.parse(readFileSync(rulesPath, 'utf-8')) as Record<string, unknown>;
+    const existing = normalizeIgnoredIssues(parsed.ignoredIssues);
+    if (!isIssueIgnored(ruleId, normRel, existing)) {
+      existing.push({ ruleId, relativePath: normRel });
+    }
+    parsed.ignoredIssues = existing;
+    writeFileSync(rulesPath, JSON.stringify(parsed, null, 2) + '\n', 'utf-8');
+    return { ok: true, filePath: rulesPath, message: `Ignored ${ruleId} in ${normRel}.` };
+  } catch (err) {
+    return {
+      ok: false,
+      filePath: rulesPath,
+      message: err instanceof Error ? err.message : 'Failed to update rules file.',
+    };
+  }
+}
+
+export function unignoreCodeGuardIssue(
+  workspacePath: string,
+  ruleId: CodeGuardRuleId,
+  relativePath: string
+): { ok: boolean; filePath: string; message: string } {
+  if (!workspacePath || isUnsafeWorkspaceRoot(workspacePath) || !existsSync(workspacePath)) {
+    return { ok: false, filePath: '', message: 'Invalid workspace directory.' };
+  }
+  const rulesPath = join(resolve(workspacePath), PROJECT_RULES_FILENAME);
+  if (!existsSync(rulesPath)) {
+    return { ok: true, filePath: rulesPath, message: 'No rules file present.' };
+  }
+  const normRel = relativePath.replace(/\\/g, '/').trim().toLowerCase();
+  try {
+    const parsed = JSON.parse(readFileSync(rulesPath, 'utf-8')) as Record<string, unknown>;
+    const existing = normalizeIgnoredIssues(parsed.ignoredIssues);
+    const next = existing.filter(
+      (entry) => !(entry.ruleId === ruleId && entry.relativePath.toLowerCase() === normRel)
+    );
+    parsed.ignoredIssues = next;
+    writeFileSync(rulesPath, JSON.stringify(parsed, null, 2) + '\n', 'utf-8');
+    return { ok: true, filePath: rulesPath, message: `Restored ${ruleId} in ${relativePath}.` };
+  } catch (err) {
+    return {
+      ok: false,
+      filePath: rulesPath,
+      message: err instanceof Error ? err.message : 'Failed to update rules file.',
+    };
   }
 }
 
@@ -171,6 +351,8 @@ export function initProjectRulesFile(
   }
   const cfg = normalizeConfig(DEFAULT_SETTINGS.codeGuard, baseSettings);
   const template = {
+    autoScanOnOpen: cfg.autoScanOnOpen,
+    respectGitignore: cfg.respectGitignore,
     excludeMetaAndGenerated: cfg.excludeMetaAndGenerated,
     maxFileLinesWarn: cfg.maxFileLinesWarn,
     maxFileLinesError: cfg.maxFileLinesError,
@@ -178,7 +360,9 @@ export function initProjectRulesFile(
     maxNestingDepth: cfg.maxNestingDepth,
     maxParameters: cfg.maxParameters,
     maxFanOut: cfg.maxFanOut,
+    maxDuplicateLines: cfg.maxDuplicateLines,
     disabledRules: cfg.disabledRules,
+    ignoredIssues: [] as CodeGuardIgnoredEntry[],
   };
   try {
     writeFileSync(rulesPath, JSON.stringify(template, null, 2) + '\n', 'utf-8');
@@ -207,6 +391,9 @@ export function isExcludedMetaOrGeneratedFile(relativePath: string): boolean {
     norm.includes('/l10n/') ||
     norm.includes('/locales/') ||
     norm.includes('/locale/') ||
+    norm.includes('/languages/') ||
+    norm.includes('/language/') ||
+    base.includes('localizations') ||
     base.startsWith('translations.') ||
     base.endsWith('.arb')
   ) {
@@ -218,6 +405,10 @@ export function isExcludedMetaOrGeneratedFile(relativePath: string): boolean {
     norm.startsWith('test/') ||
     norm.includes('/tests/') ||
     norm.includes('/__tests__/') ||
+    norm.startsWith('benchmarks/') ||
+    norm.includes('/benchmarks/') ||
+    norm.startsWith('evidence/') ||
+    norm.includes('/evidence/') ||
     /\.(?:test|spec)\.[^.]+$/i.test(base) ||
     /_test\.[^.]+$/i.test(base) ||
     /^test_[^/]+\.py$/i.test(base)
@@ -228,6 +419,8 @@ export function isExcludedMetaOrGeneratedFile(relativePath: string): boolean {
   if (
     /\.(?:g|freezed|gr|chopper|mocks)\.dart$/i.test(base) ||
     /\.(?:generated|gen)\.[^.]+$/i.test(base) ||
+    base.startsWith('generatedpluginregistrant.') ||
+    base.endsWith('.log') ||
     base.endsWith('.d.ts') ||
     base.endsWith('.min.js') ||
     base.endsWith('.min.css') ||
@@ -257,6 +450,251 @@ function isCommentOnlyLine(line: string): boolean {
     t.startsWith('*') ||
     t.startsWith('*/')
   );
+}
+
+interface ClassifiedSource {
+  codeOnly: string;
+  codeWithComments: string;
+  commentsOnly: string;
+}
+
+/**
+ * Splits source text into 3 line-preserving channels in O(N):
+ * - codeOnly: code only (strings, templates, regexes, comments replaced with spaces)
+ * - codeWithComments: code + real comments (strings, templates, regexes replaced with spaces)
+ * - commentsOnly: comments only (code, strings, templates, regexes replaced with spaces)
+ */
+function classifySourceText(source: string, language: string): ClassifiedSource {
+  const n = source.length;
+  const codeOnlyArr: string[] = [];
+  const codeWithCommentsArr: string[] = [];
+  const commentsOnlyArr: string[] = [];
+
+  const pushChar = (ch: string, inCode: boolean, inComment: boolean) => {
+    if (ch === '\n') {
+      codeOnlyArr.push('\n');
+      codeWithCommentsArr.push('\n');
+      commentsOnlyArr.push('\n');
+      return;
+    }
+    codeOnlyArr.push(inCode ? ch : ' ');
+    codeWithCommentsArr.push(inCode || inComment ? ch : ' ');
+    commentsOnlyArr.push(inComment ? ch : ' ');
+  };
+
+  if (language === 'python') {
+    let i = 0;
+    while (i < n) {
+      const ch = source[i]!;
+      if (ch === '#') {
+        while (i < n && source[i] !== '\n') {
+          pushChar(source[i]!, false, true);
+          i += 1;
+        }
+        continue;
+      }
+      const next3 = source.slice(i, i + 3);
+      if (next3 === '"""' || next3 === "'''") {
+        for (let k = 0; k < 3; k += 1) {
+          pushChar(source[i]!, false, false);
+          i += 1;
+        }
+        while (i < n) {
+          if (source[i] === '\\' && i + 1 < n) {
+            pushChar(source[i]!, false, false);
+            pushChar(source[i + 1]!, false, false);
+            i += 2;
+            continue;
+          }
+          if (source.slice(i, i + 3) === next3) {
+            for (let k = 0; k < 3; k += 1) {
+              pushChar(source[i]!, false, false);
+              i += 1;
+            }
+            break;
+          }
+          pushChar(source[i]!, false, false);
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const q = ch;
+        pushChar(ch, false, false);
+        i += 1;
+        while (i < n) {
+          const sc = source[i]!;
+          if (sc === '\\' && i + 1 < n) {
+            pushChar(sc, false, false);
+            pushChar(source[i + 1]!, false, false);
+            i += 2;
+            continue;
+          }
+          pushChar(sc, false, false);
+          i += 1;
+          if (sc === q || sc === '\n') break;
+        }
+        continue;
+      }
+      pushChar(ch, true, false);
+      i += 1;
+    }
+
+    return {
+      codeOnly: codeOnlyArr.join(''),
+      codeWithComments: codeWithCommentsArr.join(''),
+      commentsOnly: commentsOnlyArr.join(''),
+    };
+  }
+
+  let i = 0;
+  let lastNonWs = '';
+  let currentWord = '';
+  let lastWord = '';
+
+  const REGEX_PREV_WORDS = new Set([
+    'return',
+    'typeof',
+    'case',
+    'throw',
+    'in',
+    'of',
+    'else',
+    'await',
+    'yield',
+    'delete',
+    'void',
+  ]);
+
+  const canStartRegex = () => {
+    if (lastWord && REGEX_PREV_WORDS.has(lastWord)) return true;
+    return (
+      lastNonWs === '' ||
+      '([{,;:=!&|?+-*%^~<>\n'.includes(lastNonWs)
+    );
+  };
+
+  while (i < n) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+
+    if (ch === '/' && next === '/') {
+      currentWord = '';
+      while (i < n && source[i] !== '\n') {
+        pushChar(source[i]!, false, true);
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      currentWord = '';
+      pushChar(source[i]!, false, true);
+      pushChar(source[i + 1]!, false, true);
+      i += 2;
+      while (i < n) {
+        if (source[i] === '*' && source[i + 1] === '/') {
+          pushChar('*', false, true);
+          pushChar('/', false, true);
+          i += 2;
+          break;
+        }
+        pushChar(source[i]!, false, true);
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const q = ch;
+      currentWord = '';
+      pushChar(ch, false, false);
+      i += 1;
+      while (i < n) {
+        const sc = source[i]!;
+        if (sc === '\\' && i + 1 < n) {
+          pushChar(sc, false, false);
+          pushChar(source[i + 1]!, false, false);
+          i += 2;
+          continue;
+        }
+        pushChar(sc, false, false);
+        i += 1;
+        if (sc === q) break;
+        if (sc === '\n' && q !== '`') break;
+      }
+      lastNonWs = q;
+      lastWord = '';
+      continue;
+    }
+
+    if (
+      ch === '/' &&
+      next !== '/' &&
+      next !== '*' &&
+      (language === 'typescript' || language === 'javascript') &&
+      canStartRegex()
+    ) {
+      // Same-line lookahead to confirm a real /regex/flags literal (not division)
+      let scan = i + 1;
+      let inClass = false;
+      let foundEnd = -1;
+      while (scan < n && source[scan] !== '\n') {
+        const rc = source[scan]!;
+        if (rc === '\\') {
+          scan += 2;
+          continue;
+        }
+        if (rc === '[') {
+          inClass = true;
+        } else if (rc === ']' && inClass) {
+          inClass = false;
+        } else if (rc === '/' && !inClass) {
+          foundEnd = scan;
+          break;
+        }
+        scan += 1;
+      }
+      if (foundEnd > i) {
+        while (i <= foundEnd) {
+          pushChar(source[i]!, false, false);
+          i += 1;
+        }
+        while (i < n && /[a-z]/i.test(source[i]!)) {
+          pushChar(source[i]!, false, false);
+          i += 1;
+        }
+        currentWord = '';
+        lastWord = '';
+        lastNonWs = '/';
+        continue;
+      }
+    }
+
+    pushChar(ch, true, false);
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      currentWord += ch;
+      lastNonWs = ch;
+    } else {
+      if (currentWord) {
+        lastWord = currentWord;
+        currentWord = '';
+      }
+      if (ch === '\n') {
+        lastNonWs = '\n';
+        lastWord = '';
+      } else if (!/\s/.test(ch)) {
+        lastNonWs = ch;
+      }
+    }
+    i += 1;
+  }
+
+  return {
+    codeOnly: codeOnlyArr.join(''),
+    codeWithComments: codeWithCommentsArr.join(''),
+    commentsOnly: commentsOnlyArr.join(''),
+  };
 }
 
 function countParamsInsideParens(paramText: string): number {
@@ -314,11 +752,11 @@ function analyzePythonFunctionsAndNesting(
   maxNestingDepth: number,
   maxParameters: number
 ): {
-  longFunctions: Array<{ name: string; line: number; length: number }>;
+  longFunctions: Array<{ name: string; line: number; length: number; limit: number }>;
   deepNestings: Array<{ line: number; depth: number }>;
   tooManyParams: Array<{ name: string; line: number; count: number }>;
 } {
-  const longFunctions: Array<{ name: string; line: number; length: number }> = [];
+  const longFunctions: Array<{ name: string; line: number; length: number; limit: number }> = [];
   const deepNestings: Array<{ line: number; depth: number }> = [];
   const tooManyParams: Array<{ name: string; line: number; count: number }> = [];
 
@@ -384,7 +822,12 @@ function analyzePythonFunctionsAndNesting(
       }
       const fnLen = endIdx - i + 1;
       if (fnLen > maxFunctionLines) {
-        longFunctions.push({ name: fnName, line: i + 1, length: fnLen });
+        longFunctions.push({
+          name: fnName,
+          line: i + 1,
+          length: fnLen,
+          limit: maxFunctionLines,
+        });
       }
     }
   }
@@ -393,16 +836,17 @@ function analyzePythonFunctionsAndNesting(
 }
 
 function analyzeBraceFunctionsAndNesting(
-  lines: string[],
+  codeOnlyLines: string[],
   maxFunctionLines: number,
   maxNestingDepth: number,
-  maxParameters: number
+  maxParameters: number,
+  language = ''
 ): {
-  longFunctions: Array<{ name: string; line: number; length: number }>;
+  longFunctions: Array<{ name: string; line: number; length: number; limit: number }>;
   deepNestings: Array<{ line: number; depth: number }>;
   tooManyParams: Array<{ name: string; line: number; count: number }>;
 } {
-  const longFunctions: Array<{ name: string; line: number; length: number }> = [];
+  const longFunctions: Array<{ name: string; line: number; length: number; limit: number }> = [];
   const deepNestings: Array<{ line: number; depth: number }> = [];
   const tooManyParams: Array<{ name: string; line: number; count: number }> = [];
 
@@ -412,6 +856,7 @@ function analyzeBraceFunctionsAndNesting(
     'for',
     'while',
     'switch',
+    'when',
     'catch',
     'try',
     'finally',
@@ -421,27 +866,69 @@ function analyzeBraceFunctionsAndNesting(
     'new',
   ]);
 
-  let inBlockComment = false;
-  let braceDepth = 0;
+  const CONTROL_BRACE_KEYWORDS = new Set([
+    'if',
+    'else',
+    'for',
+    'while',
+    'do',
+    'switch',
+    'when',
+    'try',
+    'catch',
+    'finally',
+    'match',
+    'loop',
+  ]);
+
+  const classifyOpeningBrace = (recent: string): boolean => {
+    let idx = recent.length - 1;
+    while (idx >= 0 && /\s/.test(recent[idx]!)) idx -= 1;
+    if (idx < 0) return false;
+
+    if (recent[idx] === ')') {
+      let depth = 1;
+      idx -= 1;
+      while (idx >= 0 && depth > 0) {
+        if (recent[idx] === ')') depth += 1;
+        else if (recent[idx] === '(') depth -= 1;
+        idx -= 1;
+      }
+      while (idx >= 0 && /\s/.test(recent[idx]!)) idx -= 1;
+    }
+
+    let wordEnd = idx + 1;
+    while (idx >= 0 && /[A-Za-z0-9_$]/.test(recent[idx]!)) {
+      idx -= 1;
+    }
+    const word = recent.slice(idx + 1, wordEnd);
+    return CONTROL_BRACE_KEYWORDS.has(word);
+  };
+
+  type BraceKind = 'fn' | 'control' | 'other';
+  const braceStack: BraceKind[] = [];
+  let controlDepth = 0;
   let activeFunction: {
     name: string;
     startLine: number;
-    entryDepth: number;
-    maxRelDepth: number;
+    entryBraceDepth: number;
+    entryControlDepth: number;
+    waitingBodyBrace: boolean;
+    maxRelControlDepth: number;
     deepestLine: number;
   } | null = null;
-  let reportedDeepForCurrentFn = false;
+  let recentCode = '';
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const raw = lines[i] ?? '';
+  for (let i = 0; i < codeOnlyLines.length; i += 1) {
+    const raw = codeOnlyLines[i] ?? '';
     const trimmed = raw.trim();
 
-    if (!activeFunction && !inBlockComment && !isCommentOnlyLine(raw)) {
+    if (!activeFunction && trimmed.length > 0) {
       let fnName: string | null = null;
       let paramText: string | null = null;
 
       const fnDecl = trimmed.match(
-        /^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|fn|func)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\(([^)]*)\)/
+        /^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|fun|fn|func)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\(([^)]*)\)/
       );
       const arrowDecl = trimmed.match(
         /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*(?::[^=>]+)?=>\s*\{/
@@ -450,7 +937,10 @@ function analyzeBraceFunctionsAndNesting(
         /^(?:public\s+|private\s+|protected\s+|static\s+|async\s+|override\s+|Future<[^>]+>\s+|void\s+|bool\s+|int\s+|double\s+|String\s+|Widget\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*(?:async\s*)?(?::\s*[^\{=]+)?\{/
       );
 
-      if (fnDecl && (trimmed.includes('{') || (lines[i + 1] ?? '').trim().startsWith('{'))) {
+      if (
+        fnDecl &&
+        (trimmed.includes('{') || (codeOnlyLines[i + 1] ?? '').trim().startsWith('{'))
+      ) {
         fnName = fnDecl[1]!;
         paramText = fnDecl[2] ?? '';
       } else if (arrowDecl) {
@@ -471,75 +961,80 @@ function analyzeBraceFunctionsAndNesting(
         activeFunction = {
           name: fnName,
           startLine: i + 1,
-          entryDepth: braceDepth,
-          maxRelDepth: 0,
+          entryBraceDepth: braceStack.length,
+          entryControlDepth: controlDepth,
+          waitingBodyBrace: true,
+          maxRelControlDepth: 0,
           deepestLine: i + 1,
         };
-        reportedDeepForCurrentFn = false;
       }
     }
 
-    let inString: string | null = null;
     for (let c = 0; c < raw.length; c += 1) {
       const ch = raw[c]!;
-      const next = raw[c + 1];
-
-      if (inBlockComment) {
-        if (ch === '*' && next === '/') {
-          inBlockComment = false;
-          c += 1;
-        }
-        continue;
-      }
-      if (inString) {
-        if (ch === '\\') {
-          c += 1;
-          continue;
-        }
-        if (ch === inString) inString = null;
-        continue;
-      }
-      if (ch === '/' && next === '/') break;
-      if (ch === '/' && next === '*') {
-        inBlockComment = true;
-        c += 1;
-        continue;
-      }
-      if (ch === '"' || ch === "'" || ch === '`') {
-        inString = ch;
-        continue;
-      }
       if (ch === '{') {
-        braceDepth += 1;
-        if (activeFunction) {
-          const relDepth = Math.max(0, braceDepth - activeFunction.entryDepth - 1);
-          if (relDepth > activeFunction.maxRelDepth) {
-            activeFunction.maxRelDepth = relDepth;
-            activeFunction.deepestLine = i + 1;
+        if (
+          activeFunction &&
+          activeFunction.waitingBodyBrace &&
+          braceStack.length === activeFunction.entryBraceDepth
+        ) {
+          activeFunction.waitingBodyBrace = false;
+          braceStack.push('fn');
+        } else if (classifyOpeningBrace(recentCode)) {
+          braceStack.push('control');
+          controlDepth += 1;
+          if (activeFunction) {
+            const relCtrl = controlDepth - activeFunction.entryControlDepth;
+            if (relCtrl > activeFunction.maxRelControlDepth) {
+              activeFunction.maxRelControlDepth = relCtrl;
+              activeFunction.deepestLine = i + 1;
+            }
           }
-          if (!reportedDeepForCurrentFn && relDepth > maxNestingDepth) {
-            deepNestings.push({ line: i + 1, depth: relDepth });
-            reportedDeepForCurrentFn = true;
-          }
-        } else if (braceDepth > maxNestingDepth + 1) {
-          deepNestings.push({ line: i + 1, depth: braceDepth });
+        } else {
+          braceStack.push('other');
         }
-      } else if (ch === '}' && braceDepth > 0) {
-        braceDepth -= 1;
-        if (activeFunction && braceDepth <= activeFunction.entryDepth) {
+        recentCode += '{';
+      } else if (ch === '}' && braceStack.length > 0) {
+        const popped = braceStack.pop();
+        if (popped === 'control' && controlDepth > 0) {
+          controlDepth -= 1;
+        }
+        if (
+          activeFunction &&
+          !activeFunction.waitingBodyBrace &&
+          braceStack.length <= activeFunction.entryBraceDepth
+        ) {
           const fnLen = i + 1 - activeFunction.startLine + 1;
-          if (fnLen > maxFunctionLines) {
+          const effectiveLimit =
+            language === 'dart' && activeFunction.name === 'build'
+              ? maxFunctionLines * 2
+              : maxFunctionLines;
+          if (fnLen > effectiveLimit) {
             longFunctions.push({
               name: activeFunction.name,
               line: activeFunction.startLine,
               length: fnLen,
+              limit: effectiveLimit,
+            });
+          }
+          if (activeFunction.maxRelControlDepth > maxNestingDepth) {
+            deepNestings.push({
+              line: activeFunction.deepestLine,
+              depth: activeFunction.maxRelControlDepth,
             });
           }
           activeFunction = null;
-          reportedDeepForCurrentFn = false;
         }
+        recentCode += '}';
+      } else {
+        recentCode += ch;
+      }
+
+      if (recentCode.length > 220) {
+        recentCode = recentCode.slice(-140);
       }
     }
+    recentCode += '\n';
   }
 
   return { longFunctions, deepNestings, tooManyParams };
@@ -584,7 +1079,20 @@ export function auditSingleFileContent(
   const disabled = new Set(config.disabledRules);
   const isDisabled = (r: CodeGuardRuleId) => disabled.has(r);
   const excludedMeta = isExcludedMetaOrGeneratedFile(relativePath);
+  const isTestFile = isTestFilePath(relativePath);
   if (config.excludeMetaAndGenerated && excludedMeta) {
+    if (isTestFile && !isDisabled('silent-test-skip')) {
+      const normalizedTest = content.replace(/\r\n/g, '\n');
+      const langTest = guessLanguageFromPath(filePath);
+      const classifiedTest = classifySourceText(normalizedTest, langTest);
+      return detectSilentTestSkips(
+        filePath,
+        relativePath,
+        classifiedTest.codeOnly.split('\n'),
+        normalizedTest.split('\n'),
+        langTest
+      );
+    }
     return [];
   }
 
@@ -592,51 +1100,88 @@ export function auditSingleFileContent(
   const lines = normalized.split('\n');
   const lang = guessLanguageFromPath(filePath);
   const isCodeFile = CODE_EXTENSIONS_LANGS.has(lang);
+  const classified = classifySourceText(normalized, lang);
+  const codeOnlyLines = classified.codeOnly.split('\n');
+  const commentsOnlyLines = classified.commentsOnly.split('\n');
   const issues: CodeGuardIssue[] = [];
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i] ?? '';
+    const codeLine = codeOnlyLines[i] ?? '';
+    const commentLine = commentsOnlyLines[i] ?? '';
     const lineNum = i + 1;
     const trimmed = line.trim();
+    const isPureComment = codeLine.trim().length === 0 && commentLine.trim().length > 0;
 
     if (!isDisabled('hardcoded-secret')) {
       const lower = line.toLowerCase();
+      const isFirebaseClientOptions = /(?:^|\/)firebase_options\.dart$/i.test(
+        relativePath.replace(/\\/g, '/')
+      );
       const looksPlaceholder =
         lower.includes('example') ||
         lower.includes('placeholder') ||
         lower.includes('xxxx') ||
         lower.includes('your_') ||
         lower.includes('process.env');
-      if (!looksPlaceholder && !isCommentOnlyLine(line)) {
+      if (!looksPlaceholder && !isPureComment && !isCommentOnlyLine(line)) {
         for (const pat of SECRET_PATTERNS) {
           if (pat.regex.test(line)) {
-            issues.push(
-              makeIssue(
-                'hardcoded-secret',
-                'security',
-                'error',
-                filePath,
-                relativePath,
-                lineNum,
-                `Hardcoded secret detected (${pat.label})`,
-                `اكتشاف مفتاح سري مكتوب مباشرة (${pat.label})`,
-                `Found a literal ${pat.label} in source code. Move secrets to environment variables (.env).`,
-                `تم العثور على ${pat.label} مكتوب نصاً داخل الكود. انقله إلى متغيرات البيئة (.env).`,
-                { snippet: trimmed.slice(0, 120) }
-              )
-            );
+            if (isFirebaseClientOptions && pat.label === 'Google API Key') {
+              issues.push(
+                makeIssue(
+                  'hardcoded-secret',
+                  'security',
+                  'info',
+                  filePath,
+                  relativePath,
+                  lineNum,
+                  'Firebase client API key (firebase_options.dart)',
+                  'مفتاح Firebase العام (firebase_options.dart)',
+                  'Firebase client keys are public identifiers by design, not private secrets. Verify your Firebase Security Rules and Google Cloud API key restrictions.',
+                  'مفاتيح Firebase في تطبيقات العميل مُعرّفات عامة بطبيعتها وليست أسراراً خاصة. تأكد فقط من ضبط Firebase Security Rules وقيود المفتاح في Google Cloud.',
+                  { snippet: trimmed.slice(0, 120) }
+                )
+              );
+            } else {
+              issues.push(
+                makeIssue(
+                  'hardcoded-secret',
+                  'security',
+                  'error',
+                  filePath,
+                  relativePath,
+                  lineNum,
+                  `Hardcoded secret detected (${pat.label})`,
+                  `اكتشاف مفتاح سري مكتوب مباشرة (${pat.label})`,
+                  `Found a literal ${pat.label} in source code. Move secrets to environment variables (.env).`,
+                  `تم العثور على ${pat.label} مكتوب نصاً داخل الكود. انقله إلى متغيرات البيئة (.env).`,
+                  { snippet: trimmed.slice(0, 120) }
+                )
+              );
+            }
             break;
           }
         }
       }
     }
 
-    if (!isDisabled('hardcoded-machine-path') && !isCommentOnlyLine(line)) {
+    if (
+      !isDisabled('hardcoded-machine-path') &&
+      !isPureComment &&
+      !isCommentOnlyLine(line)
+    ) {
       const match = NON_COMMENT_PATH_REGEX.exec(line);
       if (match) {
         const pathLiteral = match[2] ?? '';
         const lowerLit = pathLiteral.toLowerCase();
+        const segMatch = pathLiteral.match(
+          /(?:[A-Za-z]:\\{1,2}Users\\{1,2}|\/(?:Users|home)\/)([^\\/]+)/i
+        );
+        const userSeg = (segMatch?.[1] ?? '').toLowerCase();
         if (
+          userSeg &&
+          !GENERIC_DEMO_USERS.has(userSeg) &&
           !lowerLit.includes('<user>') &&
           !lowerLit.includes('<username>') &&
           !lowerLit.includes('example')
@@ -660,12 +1205,12 @@ export function auditSingleFileContent(
       }
     }
 
-    if (!isDisabled('dangerous-eval-exec') && isCodeFile && !isCommentOnlyLine(line)) {
+    if (!isDisabled('dangerous-eval-exec') && isCodeFile) {
       if (
-        /\beval\s*\(/.test(line) ||
-        /\bnew\s+Function\s*\(/.test(line) ||
-        /dangerouslySetInnerHTML/.test(line) ||
-        (/(?<![.\w])exec\s*\(/.test(line) && lang === 'python')
+        /\beval\s*\(/.test(codeLine) ||
+        /\bnew\s+Function\s*\(/.test(codeLine) ||
+        /dangerouslySetInnerHTML/.test(codeLine) ||
+        (/(?<![.\w])exec\s*\(/.test(codeLine) && lang === 'python')
       ) {
         issues.push(
           makeIssue(
@@ -687,12 +1232,13 @@ export function auditSingleFileContent(
 
     if (!isDisabled('ai-placeholder')) {
       const hasPlaceholderComment =
-        /^\s*(?:\/\/|#|\*)\s*(?:TODO|FIXME)\b[:\s]/i.test(line) ||
-        /^\s*(?:\/\/|#)\s*\.\.\.\s*(?:rest of|remaining|existing)\b/i.test(line);
+        /(?:\/\/|#|\*)\s*(?:TODO|FIXME)\b[:\s]/i.test(commentLine) ||
+        /(?:\/\/|#)\s*\.\.\.\s*(?:rest of|remaining|existing)\b/i.test(commentLine);
       const hasPlaceholderThrow =
-        /\bNotImplementedError\b/.test(line) ||
-        /throw\s+new\s+Error\s*\(\s*['"]not implemented/i.test(line) ||
-        /\btodo!\s*\(/.test(line);
+        /\bNotImplementedError\b/.test(codeLine) ||
+        /\btodo!\s*\(/.test(codeLine) ||
+        (/throw\s+new\s+Error\b/.test(codeLine) &&
+          /throw\s+new\s+Error\s*\(\s*['"]not implemented/i.test(line));
       if (hasPlaceholderComment || hasPlaceholderThrow) {
         issues.push(
           makeIssue(
@@ -714,9 +1260,9 @@ export function auditSingleFileContent(
 
     if (!isDisabled('type-safety-bypass') && isCodeFile) {
       if (
-        /@ts-ignore\b/.test(line) ||
-        /@ts-nocheck\b/.test(line) ||
-        /#\s*type:\s*ignore\b/.test(line)
+        /@ts-ignore\b/.test(commentLine) ||
+        /@ts-nocheck\b/.test(commentLine) ||
+        /#\s*type:\s*ignore\b/.test(commentLine)
       ) {
         issues.push(
           makeIssue(
@@ -737,13 +1283,13 @@ export function auditSingleFileContent(
     }
   }
 
-  // Empty catch/except checks (supports single-line & multi-line empty blocks with zero comments)
+  // Empty catch/except checks using string-stripped code+comments (ignores comments like /* Ignore */ and template strings)
   if (!isDisabled('empty-catch') && isCodeFile) {
     if (lang === 'python') {
       const pyEmpty = /\bexcept(?:\s+[^:\n]+)?:\s*\n\s*pass\b/g;
       let m: RegExpExecArray | null;
-      while ((m = pyEmpty.exec(normalized)) !== null) {
-        const lineNum = normalized.slice(0, m.index).split('\n').length;
+      while ((m = pyEmpty.exec(classified.codeWithComments)) !== null) {
+        const lineNum = classified.codeWithComments.slice(0, m.index).split('\n').length;
         issues.push(
           makeIssue(
             'empty-catch',
@@ -760,24 +1306,45 @@ export function auditSingleFileContent(
         );
       }
     } else {
-      const braceEmpty = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/g;
+      const braceEmpty = /\bcatch\s*(?:\(([^)]*)\))?\s*\{\s*\}/g;
       let m: RegExpExecArray | null;
-      while ((m = braceEmpty.exec(normalized)) !== null) {
-        const lineNum = normalized.slice(0, m.index).split('\n').length;
-        issues.push(
-          makeIssue(
-            'empty-catch',
-            'reliability',
-            'error',
-            filePath,
-            relativePath,
-            lineNum,
-            'Empty catch block swallows errors silently',
-            'كتلة catch فارغة تبتلع الأخطاء بصمت',
-            'Empty catch blocks mask bugs silently. Log, handle, or rethrow appropriately.',
-            'كتلة catch الفارغة تخفي الأخطاء بدون أي أثر. سجّل الخطأ أو عالجه أو أعد رميه.'
-          )
-        );
+      while ((m = braceEmpty.exec(classified.codeWithComments)) !== null) {
+        const lineNum = classified.codeWithComments.slice(0, m.index).split('\n').length;
+        const catchParam = (m[1] ?? '').trim();
+        const isExplicitDiscard =
+          catchParam.length > 0 &&
+          (/^_(?:\s*:|\s*$)/.test(catchParam) || /\b_\s*$/.test(catchParam));
+        if (isExplicitDiscard) {
+          issues.push(
+            makeIssue(
+              'empty-catch',
+              'reliability',
+              'info',
+              filePath,
+              relativePath,
+              lineNum,
+              `Intentional ignored catch (${catchParam})`,
+              `تجاهل مقصود للخطأ (${catchParam})`,
+              'Uses explicit "_" discard parameter. Verify that failing silently here is intentional.',
+              'تم استخدام المعامل "_" لتجاهل الخطأ عمداً. تأكد فقط أن التجاهل الصامت هنا مقصود ولا يخفي مشكلة.'
+            )
+          );
+        } else {
+          issues.push(
+            makeIssue(
+              'empty-catch',
+              'reliability',
+              'error',
+              filePath,
+              relativePath,
+              lineNum,
+              'Empty catch block swallows errors silently',
+              'كتلة catch فارغة تبتلع الأخطاء بصمت',
+              'Empty catch blocks mask bugs silently. Log, handle, or rethrow appropriately.',
+              'كتلة catch الفارغة تخفي الأخطاء بدون أي أثر. سجّل الخطأ أو عالجه أو أعد رميه.'
+            )
+          );
+        }
       }
     }
   }
@@ -785,10 +1352,9 @@ export function auditSingleFileContent(
   if (!isDisabled('debug-leftover') && isCodeFile) {
     let consoleCount = 0;
     let firstConsoleLine = 1;
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i] ?? '';
-      if (isCommentOnlyLine(line)) continue;
-      if (/\bdebugger\s*;/.test(line) || /\bpdb\.set_trace\s*\(/.test(line)) {
+    for (let i = 0; i < codeOnlyLines.length; i += 1) {
+      const codeLine = codeOnlyLines[i] ?? '';
+      if (/\bdebugger\s*;/.test(codeLine) || /\bpdb\.set_trace\s*\(/.test(codeLine)) {
         issues.push(
           makeIssue(
             'debug-leftover',
@@ -803,7 +1369,7 @@ export function auditSingleFileContent(
             'احذف أمر التوقف المؤقت (debugger) قبل تسليم الكود.'
           )
         );
-      } else if (/\bconsole\.log\s*\(/.test(line)) {
+      } else if (/\bconsole\.log\s*\(/.test(codeLine)) {
         if (consoleCount === 0) firstConsoleLine = i + 1;
         consoleCount += 1;
       }
@@ -833,14 +1399,14 @@ export function auditSingleFileContent(
         makeIssue(
           'max-file-lines',
           'architecture',
-          'error',
+          'warning',
           filePath,
           relativePath,
           1,
           `File is very large (${lines.length} lines > ${config.maxFileLinesError})`,
           `حجم الملف كبير جداً (${lines.length} سطر > ${config.maxFileLinesError})`,
-          `This file has ${lines.length} lines (hard limit ${config.maxFileLinesError}). Consider splitting into focused single-responsibility modules.`,
-          `الملف يحتوي على ${lines.length} سطر وتجاوز الحد الأقصى (${config.maxFileLinesError}). يُفضّل تقسيمه إلى وحدات أصغر بمسؤولية واضحة.`,
+          `This file has ${lines.length} lines (strong limit ${config.maxFileLinesError}). Consider splitting into focused single-responsibility modules.`,
+          `الملف يحتوي على ${lines.length} سطر وتجاوز الحد القوي (${config.maxFileLinesError}). يُفضّل تقسيمه إلى وحدات أصغر بمسؤولية واضحة.`,
           { metricValue: lines.length, metricLimit: config.maxFileLinesError }
         )
       );
@@ -878,10 +1444,11 @@ export function auditSingleFileContent(
             config.maxParameters
           )
         : analyzeBraceFunctionsAndNesting(
-            lines,
+            codeOnlyLines,
             config.maxFunctionLines,
             config.maxNestingDepth,
-            config.maxParameters
+            config.maxParameters,
+            lang
           );
 
     if (!isDisabled('max-function-lines')) {
@@ -894,11 +1461,11 @@ export function auditSingleFileContent(
             filePath,
             relativePath,
             fn.line,
-            `Function "${fn.name}" is ${fn.length} lines (limit ${config.maxFunctionLines})`,
-            `الدالة "${fn.name}" طويلة (${fn.length} سطر، الحد ${config.maxFunctionLines})`,
+            `Function "${fn.name}" is ${fn.length} lines (limit ${fn.limit})`,
+            `الدالة "${fn.name}" طويلة (${fn.length} سطر، الحد ${fn.limit})`,
             `Extract smaller well-named helpers so "${fn.name}" stays easy to reason about.`,
             `قسّم الدالة "${fn.name}" إلى دوال مساعدة صغيرة وواضحة.`,
-            { metricValue: fn.length, metricLimit: config.maxFunctionLines }
+            { metricValue: fn.length, metricLimit: fn.limit }
           )
         );
       }
@@ -943,6 +1510,26 @@ export function auditSingleFileContent(
         );
       }
     }
+  }
+
+  if (!isDisabled('react-hooks-violation') && (lang === 'typescript' || lang === 'javascript')) {
+    issues.push(...detectReactHooksViolations(filePath, relativePath, codeOnlyLines, lines));
+  }
+
+  if (!isDisabled('silent-test-skip') && isTestFile) {
+    issues.push(...detectSilentTestSkips(filePath, relativePath, codeOnlyLines, lines, lang));
+  }
+
+  if (!isDisabled('missing-cleanup') && !isTestFile) {
+    issues.push(...detectMissingCleanup(filePath, relativePath, codeOnlyLines, lines, lang));
+  }
+
+  if (!isDisabled('sql-injection-concat') && !isTestFile) {
+    issues.push(...detectSqlInjectionConcat(filePath, relativePath, lines, codeOnlyLines, lang));
+  }
+
+  if (!isDisabled('unsafe-html-injection') && !isTestFile) {
+    issues.push(...detectUnsafeHtmlInjection(filePath, relativePath, lines, codeOnlyLines, lang));
   }
 
   return issues;
@@ -1025,7 +1612,12 @@ function isLikelyEntryPoint(relPosix: string): boolean {
     base.startsWith('register') ||
     lower.includes('/pages/') ||
     lower.includes('/routes/') ||
-    lower.includes('/app/')
+    lower.includes('/app/') ||
+    lower.startsWith('scripts/') ||
+    lower.includes('/scripts/') ||
+    lower.startsWith('bin/') ||
+    base.endsWith('.gradle') ||
+    base.endsWith('.gradle.kts')
   );
 }
 
@@ -1035,47 +1627,75 @@ export function auditFileCodeGuard(
   content: string,
   baseSettings: CodeGuardSettings = DEFAULT_SETTINGS.codeGuard
 ): CodeGuardIssue[] {
-  const { config } = loadEffectiveCodeGuardConfig(workspacePath, baseSettings);
+  const { config, ignoredIssues } = loadEffectiveCodeGuardConfig(workspacePath, baseSettings);
   const resolvedFile = resolve(filePath);
   const rel =
     workspacePath && !isUnsafeWorkspaceRoot(workspacePath)
       ? relative(resolve(workspacePath), resolvedFile).replace(/\\/g, '/')
       : basename(resolvedFile);
-  return auditSingleFileContent(resolvedFile, rel, content, config);
+  const raw = auditSingleFileContent(resolvedFile, rel, content, config);
+  if (ignoredIssues.length === 0) return raw;
+  return raw.filter((iss) => !isIssueIgnored(iss.ruleId, iss.relativePath, ignoredIssues));
 }
 
-export function auditWorkspaceCodeGuard(
-  workspacePath: string,
-  baseSettings: CodeGuardSettings = DEFAULT_SETTINGS.codeGuard
-): CodeGuardReport | null {
-  if (!workspacePath || !existsSync(workspacePath) || isUnsafeWorkspaceRoot(workspacePath)) {
-    return null;
-  }
+const GUARD_ASYNC_YIELD_MS = 12;
 
-  const root = resolve(workspacePath);
-  const { config, hasProjectRulesFile, projectRulesPath } = loadEffectiveCodeGuardConfig(
+function finalizeCodeGuardReport(params: {
+  root: string;
+  analysis: ProjectAnalysis;
+  config: CodeGuardSettings;
+  hasProjectRulesFile: boolean;
+  projectRulesPath: string;
+  ignoredIssues: CodeGuardIgnoredEntry[];
+  contentMap?: Map<string, string>;
+  scannedFiles: number;
+  excludedMetaFiles: number;
+  issues: CodeGuardIssue[];
+}): CodeGuardReport {
+  const {
     root,
-    baseSettings
-  );
-  const analysis = analyzeWorkspaceProject(root);
-  if (!analysis) return null;
-
+    analysis,
+    config,
+    hasProjectRulesFile,
+    projectRulesPath,
+    ignoredIssues,
+    contentMap,
+    scannedFiles,
+    excludedMetaFiles,
+  } = params;
+  let issues = params.issues;
   const disabled = new Set(config.disabledRules);
   const isDisabled = (r: CodeGuardRuleId) => disabled.has(r);
-  const issues: CodeGuardIssue[] = [];
-  let scannedFiles = 0;
-  let excludedMetaFiles = 0;
 
-  for (const node of analysis.nodes) {
-    const rel = relative(root, node.filePath).replace(/\\/g, '/');
-    if (config.excludeMetaAndGenerated && isExcludedMetaOrGeneratedFile(rel)) {
-      excludedMetaFiles += 1;
-      continue;
-    }
-    const text = safeReadTextFile(node.filePath);
-    if (text === null) continue;
-    scannedFiles += 1;
-    issues.push(...auditSingleFileContent(node.filePath, rel, text, config));
+  if (!isDisabled('hallucinated-dependency')) {
+    const depNodes = config.excludeMetaAndGenerated
+      ? analysis.nodes.filter(
+          (n) => !isExcludedMetaOrGeneratedFile(relative(root, n.filePath).replace(/\\/g, '/'))
+        )
+      : analysis.nodes;
+    issues.push(...detectHallucinatedDependencies(root, depNodes, contentMap));
+  }
+
+  if (!isDisabled('broken-local-import')) {
+    const importNodes = config.excludeMetaAndGenerated
+      ? analysis.nodes.filter(
+          (n) => !isExcludedMetaOrGeneratedFile(relative(root, n.filePath).replace(/\\/g, '/'))
+        )
+      : analysis.nodes;
+    issues.push(
+      ...detectBrokenLocalImports(root, importNodes, contentMap, config.excludeMetaAndGenerated)
+    );
+  }
+
+  if (!isDisabled('duplicate-code-block')) {
+    const dupNodes = config.excludeMetaAndGenerated
+      ? analysis.nodes.filter(
+          (n) => !isExcludedMetaOrGeneratedFile(relative(root, n.filePath).replace(/\\/g, '/'))
+        )
+      : analysis.nodes;
+    issues.push(
+      ...detectDuplicateCodeBlocks(root, dupNodes, contentMap, config.maxDuplicateLines)
+    );
   }
 
   // Architecture Graph Checks (using real dependency graph from projectAnalyzer)
@@ -1271,6 +1891,13 @@ export function auditWorkspaceCodeGuard(
     }
   }
 
+  let ignoredCount = 0;
+  if (ignoredIssues.length > 0) {
+    const before = issues.length;
+    issues = issues.filter((iss) => !isIssueIgnored(iss.ruleId, iss.relativePath, ignoredIssues));
+    ignoredCount = before - issues.length;
+  }
+
   const severityOrder: Record<CodeGuardSeverity, number> = {
     error: 0,
     warning: 1,
@@ -1314,8 +1941,151 @@ export function auditWorkspaceCodeGuard(
     excludedMetaFiles,
     hasProjectRulesFile,
     projectRulesPath,
+    ignoredIssues,
+    ignoredCount,
     counts,
     issues,
     generatedAt: Date.now(),
   };
+}
+
+export function auditWorkspaceCodeGuardFromAnalysis(
+  workspacePath: string,
+  analysis: ProjectAnalysis,
+  contentMap?: Map<string, string>,
+  baseSettings: CodeGuardSettings = DEFAULT_SETTINGS.codeGuard
+): CodeGuardReport | null {
+  if (!workspacePath || !existsSync(workspacePath) || isUnsafeWorkspaceRoot(workspacePath)) {
+    return null;
+  }
+
+  const root = resolve(workspacePath);
+  const { config, hasProjectRulesFile, projectRulesPath, ignoredIssues } =
+    loadEffectiveCodeGuardConfig(root, baseSettings);
+
+  const issues: CodeGuardIssue[] = [];
+  let scannedFiles = 0;
+  let excludedMetaFiles = 0;
+
+  for (const node of analysis.nodes) {
+    const rel = relative(root, node.filePath).replace(/\\/g, '/');
+    const isExcluded = config.excludeMetaAndGenerated && isExcludedMetaOrGeneratedFile(rel);
+    if (isExcluded) {
+      excludedMetaFiles += 1;
+      if (isTestFilePath(rel) && !config.disabledRules.includes('silent-test-skip')) {
+        const text = contentMap?.get(node.filePath) ?? safeReadTextFile(node.filePath);
+        if (text !== null) {
+          issues.push(...auditSingleFileContent(node.filePath, rel, text, config));
+        }
+      }
+      continue;
+    }
+    const text = contentMap?.get(node.filePath) ?? safeReadTextFile(node.filePath);
+    if (text === null) continue;
+    scannedFiles += 1;
+    issues.push(...auditSingleFileContent(node.filePath, rel, text, config));
+  }
+
+  return finalizeCodeGuardReport({
+    root,
+    analysis,
+    config,
+    hasProjectRulesFile,
+    projectRulesPath,
+    ignoredIssues,
+    contentMap,
+    scannedFiles,
+    excludedMetaFiles,
+    issues,
+  });
+}
+
+export function auditWorkspaceCodeGuard(
+  workspacePath: string,
+  baseSettings: CodeGuardSettings = DEFAULT_SETTINGS.codeGuard
+): CodeGuardReport | null {
+  if (!workspacePath || !existsSync(workspacePath) || isUnsafeWorkspaceRoot(workspacePath)) {
+    return null;
+  }
+
+  const root = resolve(workspacePath);
+  const { config } = loadEffectiveCodeGuardConfig(root, baseSettings);
+  const contentOutMap = new Map<string, string>();
+  const analysis = analyzeWorkspaceProject(root, 5000, 2500, {
+    respectGitignore: config.respectGitignore,
+    contentOutMap,
+  });
+  if (!analysis) return null;
+
+  return auditWorkspaceCodeGuardFromAnalysis(root, analysis, contentOutMap, baseSettings);
+}
+
+/**
+ * Non-blocking async Code Guard audit that shares the single-pass file cache from
+ * analyzeWorkspaceProjectAsync, yields every ~12ms, and honors AbortSignal.
+ */
+export async function auditWorkspaceCodeGuardAsync(
+  workspacePath: string,
+  baseSettings: CodeGuardSettings = DEFAULT_SETTINGS.codeGuard,
+  signal?: AbortSignal
+): Promise<CodeGuardReport | null> {
+  if (!workspacePath || !existsSync(workspacePath) || isUnsafeWorkspaceRoot(workspacePath)) {
+    return null;
+  }
+  if (signal?.aborted) return null;
+
+  const root = resolve(workspacePath);
+  const { config, hasProjectRulesFile, projectRulesPath, ignoredIssues } =
+    loadEffectiveCodeGuardConfig(root, baseSettings);
+  const contentOutMap = new Map<string, string>();
+  const analysis = await analyzeWorkspaceProjectAsync(root, 5000, 6000, {
+    respectGitignore: config.respectGitignore,
+    signal,
+    contentOutMap,
+  });
+  if (!analysis || signal?.aborted) return null;
+
+  const issues: CodeGuardIssue[] = [];
+  let scannedFiles = 0;
+  let excludedMetaFiles = 0;
+  let lastYield = performance.now();
+
+  for (const node of analysis.nodes) {
+    if (signal?.aborted) return null;
+    const rel = relative(root, node.filePath).replace(/\\/g, '/');
+    if (config.excludeMetaAndGenerated && isExcludedMetaOrGeneratedFile(rel)) {
+      excludedMetaFiles += 1;
+      if (isTestFilePath(rel) && !config.disabledRules.includes('silent-test-skip')) {
+        const text = contentOutMap.get(node.filePath) ?? safeReadTextFile(node.filePath);
+        if (text !== null) {
+          issues.push(...auditSingleFileContent(node.filePath, rel, text, config));
+        }
+      }
+    } else {
+      const text = contentOutMap.get(node.filePath) ?? safeReadTextFile(node.filePath);
+      if (text !== null) {
+        scannedFiles += 1;
+        issues.push(...auditSingleFileContent(node.filePath, rel, text, config));
+      }
+    }
+
+    if (performance.now() - lastYield >= GUARD_ASYNC_YIELD_MS) {
+      await new Promise<void>((r) => setImmediate(r));
+      lastYield = performance.now();
+      if (signal?.aborted) return null;
+    }
+  }
+
+  return finalizeCodeGuardReport({
+    root,
+    analysis,
+    config,
+    hasProjectRulesFile,
+    projectRulesPath,
+    ignoredIssues,
+    contentMap: contentOutMap,
+    scannedFiles,
+    excludedMetaFiles,
+    issues,
+  });
 }

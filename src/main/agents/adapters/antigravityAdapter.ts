@@ -53,11 +53,15 @@ export function findNewestAntigravityTranscript(
 export function createAntigravityAdapter(
   getHelpers: () => ParserHelpers,
   onEvents: (events: ShowCodeEventInput[]) => void,
-  onStatusChange?: (state: AdapterState) => void
+  onStatusChange?: (state: AdapterState) => void,
+  onDirectoryActivity?: () => void,
+  brainRoot = join(homedir(), '.gemini', 'antigravity', 'brain')
 ): JsonlSessionAdapter {
   return new JsonlSessionAdapter({
     scanIntervalMs: 1500,
-    findNewestFile: () => findNewestAntigravityTranscript(),
+    watchRoots: [brainRoot],
+    onDirectoryActivity,
+    findNewestFile: () => findNewestAntigravityTranscript(brainRoot),
     parseLine: (entry) => parseAntigravityLine(entry, getHelpers()),
     isTurnStart: isAntigravityTurnStart,
     onEvents,

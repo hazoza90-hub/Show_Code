@@ -57,7 +57,7 @@ export class SqliteSessionAdapter {
     if (this.timer) return;
     this.setState('listening');
     this.pollNow();
-    this.timer = setInterval(() => this.pollNow(), this.config.pollIntervalMs ?? 1500);
+    this.timer = setInterval(() => this.pollNow(), this.config.pollIntervalMs ?? 500);
   }
 
   stop(): void {

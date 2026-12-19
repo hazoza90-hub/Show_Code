@@ -52,8 +52,8 @@ export function computeGridPanes(
   candidates: GridPaneCandidate[],
   gridSettings: Pick<
     TerminalGridSettings,
-    'overflowMode' | 'maxPanes' | 'includeTerminalPane'
-  > & { activePaneFocus?: GridActivePaneFocus },
+    'overflowMode' | 'includeTerminalPane'
+  > & { maxPanes: number; activePaneFocus?: GridActivePaneFocus },
   incomingId?: string
 ): string[] {
   const byId = new Map(candidates.map((c) => [c.id, c]));
@@ -100,6 +100,9 @@ export function computeGridPanes(
   if (gridSettings.activePaneFocus === 'bring-to-top') {
     const indexById = new Map(ordered.map((id, idx) => [id, idx]));
     ordered = [...ordered].sort((a, b) => {
+      const aBusy = Boolean(byId.get(a)?.hasPendingJobs);
+      const bBusy = Boolean(byId.get(b)?.hasPendingJobs);
+      if (aBusy !== bBusy) return aBusy ? -1 : 1;
       if (a === incomingId && b !== incomingId) return -1;
       if (b === incomingId && a !== incomingId) return 1;
       const diff =
@@ -110,4 +113,52 @@ export function computeGridPanes(
   }
 
   return ordered;
+}
+
+export const DEFAULT_SMOOTH_ANIMATION_SLOTS = 6;
+
+export interface AnimatedPaneCandidate {
+  id: string;
+  lastActivityAt: number;
+  hasPendingJobs: boolean;
+  isInViewport: boolean;
+}
+
+/**
+ * Selects which visible busy grid panes receive live typing animations simultaneously.
+ * In 'smooth-6' mode, up to 6 visible panes animate at once in a dynamic pool — as soon as
+ * one finishes, its slot passes immediately to the next busy visible pane.
+ */
+export function computeAnimatedPaneIds(
+  candidates: AnimatedPaneCandidate[],
+  options: {
+    typingConcurrency: 'parallel' | 'sequential';
+    animationBudget?: 'smooth-6' | 'unlimited';
+    lastActivePaneId?: string | null;
+    maxSlots?: number;
+  }
+): Set<string> {
+  const busy = candidates.filter((c) => c.hasPendingJobs);
+  if (busy.length === 0) return new Set();
+
+  if (options.typingConcurrency === 'sequential') {
+    const visibleFirst = busy.find((c) => c.isInViewport);
+    return new Set([(visibleFirst ?? busy[0]!).id]);
+  }
+
+  const visibleBusy = busy.filter((c) => c.isInViewport);
+  if ((options.animationBudget ?? 'smooth-6') === 'unlimited') {
+    return new Set(visibleBusy.map((c) => c.id));
+  }
+
+  const limit = Math.max(1, options.maxSlots ?? DEFAULT_SMOOTH_ANIMATION_SLOTS);
+  const sorted = [...visibleBusy].sort((a, b) => {
+    if (options.lastActivePaneId) {
+      if (a.id === options.lastActivePaneId && b.id !== options.lastActivePaneId) return -1;
+      if (b.id === options.lastActivePaneId && a.id !== options.lastActivePaneId) return 1;
+    }
+    return b.lastActivityAt - a.lastActivityAt;
+  });
+
+  return new Set(sorted.slice(0, limit).map((c) => c.id));
 }

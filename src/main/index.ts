@@ -1,8 +1,16 @@
-import { app, BrowserWindow, shell } from 'electron';
+import { app, BrowserWindow, Menu, nativeImage, Notification, shell, Tray } from 'electron';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { IPC_CHANNELS } from '../shared/types/ipc';
+import { IPC_CHANNELS, type BackgroundOpenProjectPayload } from '../shared/types/ipc';
+import type { AppSettings } from '../shared/types/settings';
+import {
+  BackgroundNotificationGate,
+  getTrayLabels,
+  shouldHideToTray,
+} from './agents/backgroundMonitor';
 import { conPtyManager } from './agents/conptyManager';
+import { analysisWorkerClient } from './agents/analysisWorkerClient';
+import { sessionWorkerClient } from './agents/sessionWorkerClient';
 import { cliChatRunner } from './agents/cliChatRunner';
 import { cliInstaller } from './agents/cliInstaller';
 import { orchestrator } from './agents/orchestrator';
@@ -12,9 +20,111 @@ import { registerIpcHandlers } from './ipc/registerIpc';
 import { settingsStore } from './store/settingsStore';
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
+const notificationGate = new BackgroundNotificationGate();
+const startedInBackground = process.argv.includes('--background');
 
-function createWindow(): void {
-  const iconPath = join(__dirname, '../../build/icon.ico');
+function resolveIconPath(): string {
+  return join(__dirname, '../../build/icon.ico');
+}
+
+function showAndFocusWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow(false);
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function applyLaunchAtStartup(enabled: boolean): void {
+  if (!app.isPackaged) return;
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: enabled,
+      args: enabled ? ['--background'] : [],
+    });
+  } catch {
+    // Ignore OS policy restrictions gracefully
+  }
+}
+
+function updateTrayMenu(): void {
+  if (!tray) return;
+  const settings = settingsStore.get();
+  const labels = getTrayLabels(settings.language, notificationGate.isPaused());
+  tray.setToolTip(labels.tooltip);
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      {
+        label: labels.open,
+        click: () => showAndFocusWindow(),
+      },
+      {
+        label: labels.togglePause,
+        click: () => {
+          notificationGate.setPaused(!notificationGate.isPaused());
+          updateTrayMenu();
+        },
+      },
+      { type: 'separator' },
+      {
+        label: labels.quit,
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ])
+  );
+}
+
+function ensureTray(): void {
+  if (tray) {
+    updateTrayMenu();
+    return;
+  }
+  const iconPath = resolveIconPath();
+  const icon = existsSync(iconPath)
+    ? nativeImage.createFromPath(iconPath)
+    : nativeImage.createEmpty();
+  try {
+    tray = new Tray(icon);
+    tray.on('click', () => showAndFocusWindow());
+    tray.on('double-click', () => showAndFocusWindow());
+    updateTrayMenu();
+  } catch {
+    tray = null;
+  }
+}
+
+function destroyTray(): void {
+  if (tray) {
+    try {
+      tray.destroy();
+    } catch {
+      // Ignore
+    }
+    tray = null;
+  }
+}
+
+function handleSettingsUpdated(settings: AppSettings): void {
+  applyLaunchAtStartup(Boolean(settings.backgroundMonitoring?.launchAtStartup));
+  if (settings.backgroundMonitoring?.enabled) {
+    ensureTray();
+  } else if (mainWindow && mainWindow.isVisible()) {
+    destroyTray();
+  }
+  updateTrayMenu();
+}
+
+function createWindow(showOnReady = true): void {
+  const iconPath = resolveIconPath();
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -33,7 +143,18 @@ function createWindow(): void {
   });
 
   mainWindow.on('ready-to-show', () => {
-    mainWindow?.show();
+    if (showOnReady) {
+      mainWindow?.show();
+    }
+  });
+
+  mainWindow.on('close', (event) => {
+    const current = settingsStore.get();
+    if (shouldHideToTray(current, isQuitting)) {
+      event.preventDefault();
+      ensureTray();
+      mainWindow?.hide();
+    }
   });
 
   mainWindow.on('maximize', () => {
@@ -52,6 +173,12 @@ function createWindow(): void {
   eventBus.setForwarder((event) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send(IPC_CHANNELS.EVENT_STREAM, event);
+    }
+  });
+
+  eventBus.setBatchForwarder((events) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(IPC_CHANNELS.EVENT_STREAM_BATCH, events);
     }
   });
 
@@ -138,33 +265,105 @@ function createWindow(): void {
     cliInstaller.cancelAll();
     void windowDocker.detach(null);
     eventBus.setForwarder(null);
+    eventBus.setBatchForwarder(null);
     eventBus.clearDemoTimers();
     mainWindow = null;
   });
 }
 
-app.whenReady().then(() => {
-  const initialSettings = settingsStore.load();
-  registerIpcHandlers(() => mainWindow);
-  createWindow();
-  void orchestrator.start(initialSettings);
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    showAndFocusWindow();
   });
-});
+
+  if (process.platform === 'win32') {
+    app.setAppUserModelId('com.showcode.app');
+  }
+
+  app.whenReady().then(() => {
+    const initialSettings = settingsStore.load();
+    applyLaunchAtStartup(Boolean(initialSettings.backgroundMonitoring?.launchAtStartup));
+    registerIpcHandlers(() => mainWindow, handleSettingsUpdated);
+
+    const openHidden =
+      startedInBackground && Boolean(initialSettings.backgroundMonitoring?.enabled);
+    if (initialSettings.backgroundMonitoring?.enabled) {
+      ensureTray();
+    }
+    createWindow(!openHidden);
+    void orchestrator.start(initialSettings);
+
+    // Native OS notifications for live agent activity while hidden, minimized, or unfocused
+    eventBus.on('event', (event) => {
+      if (!Notification.isSupported()) return;
+      const current = settingsStore.get();
+      const notifyEnabled = Boolean(current.backgroundMonitoring?.notificationsEnabled);
+      const isFocused = Boolean(
+        mainWindow &&
+          !mainWindow.isDestroyed() &&
+          mainWindow.isVisible() &&
+          !mainWindow.isMinimized() &&
+          mainWindow.isFocused()
+      );
+      const decision = notificationGate.evaluate(event, {
+        enabled: notifyEnabled,
+        isWindowFocused: isFocused,
+        language: current.language,
+      });
+      if (!decision) return;
+
+      try {
+        const iconPath = resolveIconPath();
+        const notif = new Notification({
+          title: decision.title,
+          body: decision.body,
+          ...(existsSync(iconPath) ? { icon: iconPath } : {}),
+        });
+        notif.on('click', () => {
+          showAndFocusWindow();
+          const payload: BackgroundOpenProjectPayload = {
+            workspacePath: decision.workspacePath,
+            agent: decision.agent,
+          };
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC_CHANNELS.BACKGROUND_OPEN_PROJECT, payload);
+          }
+        });
+        notif.on('failed', (_ev, error) => {
+          console.warn('[ShowCode Notification failed]', error);
+        });
+        notif.show();
+      } catch {
+        // Ignore transient OS notification failures
+      }
+    });
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow(true);
+      } else {
+        showAndFocusWindow();
+      }
+    });
+  });
+}
 
 app.on('before-quit', () => {
+  isQuitting = true;
+  destroyTray();
   orchestrator.stopAll();
+  analysisWorkerClient.dispose();
+  sessionWorkerClient.dispose();
   conPtyManager.killAll();
   cliChatRunner.cancelAll();
   windowDocker.dispose();
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && !settingsStore.get().backgroundMonitoring?.enabled) {
     app.quit();
   }
 });

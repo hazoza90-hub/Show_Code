@@ -1,20 +1,25 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FolderOpen,
   Maximize2,
   Minimize2,
   Play,
-  Radio,
   Terminal,
 } from 'lucide-react';
+import appIconUrl from '../../assets/app-icon.png';
 import type { AgentKind } from '../../../../shared/types/events';
 import type { FileXrayAnalysis } from '../../../../shared/types/ipc';
 import type { GridColumns } from '../../../../shared/types/settings';
 import { useAppStore } from '../../store/useAppStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { buildDisambiguatedLabels } from '../../lib/fileLabels';
-import { computeAdaptiveGridCols, computeGridPanes } from '../../lib/gridSlots';
+import {
+  computeAdaptiveGridCols,
+  computeAnimatedPaneIds,
+  computeGridPanes,
+} from '../../lib/gridSlots';
 import { AgentLogo, getAgentDisplayName } from '../common/AgentLogo';
+import { AgentRobotAvatar } from './AgentRobotAvatar';
 import { CodeXrayCard } from './CodeXrayCard';
 import { TerminalGridPane } from './TerminalGridPane';
 
@@ -77,7 +82,7 @@ function getGridClasses(
   };
 }
 
-function LiveShellTile({
+export function LiveShellTile({
   isMaximized = false,
   onToggleMaximize,
 }: {
@@ -89,6 +94,7 @@ function LiveShellTile({
   const agentStatus = useAppStore((s) => s.agentStatus);
   const events = useAppStore((s) => s.events);
   const paneStyle = useAppStore((s) => s.settings.terminalGrid.paneStyle);
+  const agentPresence = useAppStore((s) => s.settings.agentPresence);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -101,6 +107,7 @@ function LiveShellTile({
 
   return (
     <div
+      data-terminal-pane="true"
       className="flex min-h-0 flex-col overflow-hidden rounded-xl border transition-colors duration-150"
       style={{
         backgroundColor: 'var(--bg-app)',
@@ -113,7 +120,7 @@ function LiveShellTile({
       <div
         dir="ltr"
         onDoubleClick={onToggleMaximize}
-        className="flex h-7 shrink-0 items-center justify-between border-b px-2.5 font-mono text-[11px]"
+        className={`orbital-pane-header flex h-7 shrink-0 items-center justify-between border-b px-2.5 font-mono text-[11px] ${agentStatus.status !== 'idle' ? 'orbital-pane-header-busy' : ''}`}
         style={{
           backgroundColor: isRaw ? 'var(--bg-app)' : 'var(--bg-elevated)',
           borderColor: 'var(--border)',
@@ -126,6 +133,17 @@ function LiveShellTile({
           </span>
         </div>
         <div className="flex items-center gap-1.5">
+          {(agentPresence?.enabled ?? false) &&
+            (agentPresence?.style ?? 'robot-swarm') === 'robot-swarm' &&
+            (agentStatus.status === 'running' ||
+              (terminalLines.length > 0 && terminalLines[terminalLines.length - 1]?.stream === 'cmd')) && (
+              <AgentRobotAvatar
+                agent={agentStatus.agent}
+                tool="terminal"
+                size="mini"
+                working
+              />
+            )}
           <span
             className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
             style={{
@@ -142,7 +160,7 @@ function LiveShellTile({
             <button
               type="button"
               onClick={onToggleMaximize}
-              className="rounded p-0.5 opacity-65 transition-opacity hover:opacity-100"
+              className="orbital-pane-actions rounded p-0.5 opacity-65 transition-opacity hover:opacity-100"
               title={isMaximized ? t('paneRestoreTooltip') : t('paneMaximizeTooltip')}
               aria-label={isMaximized ? t('paneRestoreTooltip') : t('paneMaximizeTooltip')}
             >
@@ -159,7 +177,7 @@ function LiveShellTile({
       <div
         ref={scrollRef}
         dir="ltr"
-        className="flex-1 space-y-1 overflow-y-auto p-2.5 font-mono text-xs leading-relaxed"
+        className="orbital-pane-body flex-1 space-y-1 overflow-y-auto p-2.5 font-mono text-xs leading-relaxed"
       >
         <div style={{ color: 'var(--text-muted)' }}>
           [{agentStatus.agent}] {agentStatus.message || t('statusIdle')}
@@ -282,28 +300,37 @@ export function TerminalGridView({
     manualPausedFollow,
   ]);
 
-  const tabMap = new Map(tabs.map((tab) => [tab.id, tab]));
+  const tabMap = useMemo(() => new Map(tabs.map((tab) => [tab.id, tab])), [tabs]);
 
   // Dynamically compute visible slice at render time so Cap <-> Scrollable never loses panes
-  const visibleIds = overrideTabIds
-    ? overrideTabIds
-    : computeGridPanes(
-        paneOrder,
-        tabs.map((tab) => ({
-          id: tab.id,
-          lastActivityAt: tab.lastActivityAt,
-          hasPendingJobs: tab.animationQueue.length > 0,
-        })),
-        gridSettings,
-        lastActivePaneId ?? undefined
-      );
+  const visibleIds = useMemo(
+    () =>
+      overrideTabIds
+        ? overrideTabIds
+        : computeGridPanes(
+            paneOrder,
+            tabs.map((tab) => ({
+              id: tab.id,
+              lastActivityAt: tab.lastActivityAt,
+              hasPendingJobs: tab.animationQueue.length > 0,
+            })),
+            gridSettings,
+            lastActivePaneId ?? undefined
+          ),
+    [overrideTabIds, paneOrder, tabs, gridSettings, lastActivePaneId]
+  );
 
-  const visibleTabs = visibleIds
-    .map((id) => tabMap.get(id))
-    .filter((tab): tab is NonNullable<typeof tab> => Boolean(tab));
+  const visibleTabs = useMemo(
+    () =>
+      visibleIds
+        .map((id) => tabMap.get(id))
+        .filter((tab): tab is NonNullable<typeof tab> => Boolean(tab)),
+    [visibleIds, tabMap]
+  );
   const visibleOrderKey = visibleTabs.map((tab) => tab.id).join('|');
-  const disambiguatedLabels = buildDisambiguatedLabels(
-    visibleTabs.map((tab) => tab.filePath)
+  const disambiguatedLabels = useMemo(
+    () => buildDisambiguatedLabels(visibleTabs.map((tab) => tab.filePath)),
+    [visibleTabs]
   );
 
   useEffect(() => {
@@ -363,10 +390,19 @@ export function TerminalGridView({
     return () => observer.disconnect();
   }, [visibleOrderKey, gridSettings.overflowMode, maximizedPaneId]);
 
-  const inspectGridLine = (filePath: string, content: string, line: number) => {
-    if (xrayPinned) return;
-    setInspectedTarget({ filePath, content, line });
-  };
+  const inspectGridLine = useCallback(
+    (filePath: string, content: string, line: number) => {
+      if (xrayPinned) return;
+      setInspectedTarget({ filePath, content, line });
+    },
+    [xrayPinned]
+  );
+  const handleFocusPaneId = useCallback((tabId: string) => {
+    setFocusedPaneId(tabId);
+  }, []);
+  const handleToggleMaximizeId = useCallback((tabId: string) => {
+    setMaximizedPaneId((prev) => (prev === tabId ? null : tabId));
+  }, []);
 
   // Load X-Ray analysis for clicked line inside any grid pane
   useEffect(() => {
@@ -439,6 +475,46 @@ export function TerminalGridView({
     void updateSettings({ displayMode: 'review' });
   };
 
+  const openInReview = useCallback(
+    (tabId: string) => {
+      setDiffViewOpen(false);
+      setActiveTab(tabId, true);
+      void updateSettings({ displayMode: 'review' });
+    },
+    [setDiffViewOpen, setActiveTab, updateSettings]
+  );
+
+  const animatedPaneIds = useMemo(
+    () =>
+      computeAnimatedPaneIds(
+        visibleTabs.map((tab, idx) => ({
+          id: tab.id,
+          lastActivityAt: tab.lastActivityAt,
+          hasPendingJobs: tab.animationQueue.length > 0,
+          isInViewport:
+            visibleTabs.length <= 8 ||
+            Boolean(overrideTabIds) ||
+            inViewportIds.has(tab.id) ||
+            focusedPaneId === tab.id ||
+            (!hasObservedRef.current && (idx < 8 || tab.id === lastActivePaneId)),
+        })),
+        {
+          typingConcurrency: gridSettings.typingConcurrency,
+          animationBudget: gridSettings.animationBudget ?? 'smooth-6',
+          lastActivePaneId,
+        }
+      ),
+    [
+      visibleTabs,
+      overrideTabIds,
+      inViewportIds,
+      focusedPaneId,
+      lastActivePaneId,
+      gridSettings.typingConcurrency,
+      gridSettings.animationBudget,
+    ]
+  );
+
   if (visibleTabs.length === 0) {
     return (
       <div
@@ -461,7 +537,12 @@ export function TerminalGridView({
               boxShadow: '0 0 20px var(--accent-glow)',
             }}
           >
-            <Radio className="h-7 w-7 live-dot-pulse" style={{ color: 'var(--accent)' }} />
+            <img
+              src={appIconUrl}
+              alt="ShowCode"
+              className="h-10 w-10 object-contain"
+              draggable={false}
+            />
           </div>
 
           <h1
@@ -556,12 +637,6 @@ export function TerminalGridView({
   const firstBusyTabId =
     visibleTabs.find((tab) => tab.animationQueue.length > 0)?.id ?? null;
 
-  const openInReview = (tabId: string) => {
-    setDiffViewOpen(false);
-    setActiveTab(tabId, true);
-    void updateSettings({ displayMode: 'review' });
-  };
-
   if (maximizedPaneId === '__live_shell__' && showShellTile) {
     return (
       <div
@@ -604,11 +679,9 @@ export function TerminalGridView({
                 : null
             }
             xrayHintsByLine={hintsMap}
-            onInspectLine={(line) =>
-              inspectGridLine(maximizedTab.filePath, maximizedTab.content, line)
-            }
-            onToggleMaximize={() => setMaximizedPaneId(null)}
-            onOpenInReview={() => openInReview(maximizedTab.id)}
+            onInspectPaneLine={inspectGridLine}
+            onToggleMaximizeId={handleToggleMaximizeId}
+            onOpenInReviewId={openInReview}
           />
         </div>
         {inspectedTarget && (
@@ -653,9 +726,7 @@ export function TerminalGridView({
         }}
       >
         {visibleTabs.map((tab, idx) => {
-          const canAnimate =
-            gridSettings.typingConcurrency === 'parallel' ||
-            tab.id === firstBusyTabId;
+          const canAnimate = animatedPaneIds.has(tab.id);
           const isInViewport =
             visibleTabs.length <= 8 ||
             Boolean(overrideTabIds) ||
@@ -677,10 +748,10 @@ export function TerminalGridView({
                 inspectedTarget?.filePath === tab.filePath ? inspectedTarget.line : null
               }
               xrayHintsByLine={hintsMap}
-              onInspectLine={(line) => inspectGridLine(tab.filePath, tab.content, line)}
-              onFocusPane={() => setFocusedPaneId(tab.id)}
-              onToggleMaximize={() => setMaximizedPaneId(tab.id)}
-              onOpenInReview={() => openInReview(tab.id)}
+              onInspectPaneLine={inspectGridLine}
+              onFocusPaneId={handleFocusPaneId}
+              onToggleMaximizeId={handleToggleMaximizeId}
+              onOpenInReviewId={openInReview}
             />
           );
         })}

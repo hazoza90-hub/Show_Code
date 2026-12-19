@@ -48,6 +48,12 @@ function randomScrambleString(len: number): string {
   return out;
 }
 
+export interface TypingPresencePoint {
+  line: number;
+  col: number;
+  activity: 'typing' | 'reading';
+}
+
 /**
  * 60fps incremental animation controller operating directly on Monaco's ITextModel
  * via `model.applyEdits` and `createDecorationsCollection`.
@@ -60,6 +66,11 @@ export class MonacoTypingController {
   private dimDecorations: monaco.editor.IEditorDecorationsCollection | null = null;
   private activeToken: CancelToken | null = null;
   private fadeTimer: ReturnType<typeof setTimeout> | null = null;
+  private presenceListener: ((point: TypingPresencePoint | null) => void) | null = null;
+
+  setPresenceListener(listener: ((point: TypingPresencePoint | null) => void) | null): void {
+    this.presenceListener = listener;
+  }
 
   attach(editor: monaco.editor.IStandaloneCodeEditor): void {
     this.editor = editor;
@@ -71,6 +82,8 @@ export class MonacoTypingController {
 
   detach(): void {
     this.cancel();
+    this.presenceListener?.(null);
+    this.presenceListener = null;
     this.editor = null;
     this.cursorDecorations = null;
     this.editDecorations = null;
@@ -94,6 +107,7 @@ export class MonacoTypingController {
     this.cursorDecorations?.clear();
     this.readDecorations?.clear();
     this.dimDecorations?.clear();
+    this.presenceListener?.(null);
   }
 
   clearAllDecorations(): void {
@@ -195,6 +209,7 @@ export class MonacoTypingController {
     ];
 
     this.cursorDecorations.set(items);
+    this.presenceListener?.({ line: safeLine, col: safeCol, activity: 'typing' });
   }
 
   private highlightLines(
@@ -334,6 +349,7 @@ export class MonacoTypingController {
         },
       ]);
       this.revealIfFollowing(currentLine, isFollowEnabled);
+      this.presenceListener?.({ line: currentLine, col: 1, activity: 'reading' });
 
       if (progress >= 1) break;
       await nextFrame(token);
@@ -343,6 +359,7 @@ export class MonacoTypingController {
     if (!token.cancelled) {
       this.readDecorations?.clear();
       this.dimDecorations?.clear();
+      this.presenceListener?.(null);
     }
   }
 

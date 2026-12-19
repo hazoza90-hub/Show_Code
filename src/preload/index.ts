@@ -2,12 +2,15 @@ import { contextBridge, ipcRenderer } from 'electron';
 import {
   IPC_CHANNELS,
   type AdapterRuntimeStatus,
+  type BackgroundOpenProjectPayload,
   type CliAgentId,
   type CliChatSendRequest,
   type CliChatStreamEvent,
   type CliInstallStreamEvent,
   type CodeGuardIssue,
   type CodeGuardReport,
+  type DeepCheckInstallStreamEvent,
+  type DeepCheckToolId,
   type DiscoveredSession,
   type DockSplitRequest,
   type PtyDataPayload,
@@ -44,6 +47,8 @@ const api: ShowCodeAPI = {
     ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_GET_GIT_STATS, workspacePath),
   analyzeWorkspace: (workspacePath: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_ANALYZE, workspacePath),
+  scanWorkspaceBundle: (workspacePath: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_SCAN_BUNDLE, workspacePath),
   inspectFileXray: (workspacePath: string | null, filePath: string, content: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_INSPECT_XRAY, workspacePath, filePath, content),
   auditWorkspaceCodeGuard: (workspacePath: string): Promise<CodeGuardReport | null> =>
@@ -56,6 +61,30 @@ const api: ShowCodeAPI = {
     ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_AUDIT_FILE, workspacePath, filePath, content),
   initProjectRulesFile: (workspacePath: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_INIT_PROJECT_RULES, workspacePath),
+  ignoreCodeGuardIssue: (workspacePath: string, ruleId, relativePath: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_IGNORE_ISSUE, workspacePath, ruleId, relativePath),
+  unignoreCodeGuardIssue: (workspacePath: string, ruleId, relativePath: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_UNIGNORE_ISSUE, workspacePath, ruleId, relativePath),
+  detectDeepCheckTools: (workspacePath: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_DETECT_DEEP_TOOLS, workspacePath),
+  runDeepCodeGuard: (workspacePath: string, toolIds?: DeepCheckToolId[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_RUN_DEEP_CHECK, workspacePath, toolIds),
+  installDeepCheckTool: (workspacePath: string, toolId: DeepCheckToolId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_INSTALL_DEEP_TOOL, workspacePath, toolId),
+  cancelDeepCheckInstall: (toolId: DeepCheckToolId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.CODE_GUARD_CANCEL_DEEP_INSTALL, toolId),
+  onDeepCheckInstallEvent: (callback) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      event: DeepCheckInstallStreamEvent
+    ) => {
+      callback(event);
+    };
+    ipcRenderer.on(IPC_CHANNELS.CODE_GUARD_DEEP_INSTALL_EVENT, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.CODE_GUARD_DEEP_INSTALL_EVENT, handler);
+    };
+  },
   revealInExplorer: (filePath: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.FILE_REVEAL, filePath),
   readFileForView: (filePath: string) =>
@@ -180,6 +209,15 @@ const api: ShowCodeAPI = {
       ipcRenderer.removeListener(IPC_CHANNELS.EVENT_STREAM, handler);
     };
   },
+  onEventBatch: (callback) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: ShowCodeEvent[]) => {
+      callback(payload);
+    };
+    ipcRenderer.on(IPC_CHANNELS.EVENT_STREAM_BATCH, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.EVENT_STREAM_BATCH, handler);
+    };
+  },
   checkAgentCliTools: (forceRefresh?: boolean) =>
     ipcRenderer.invoke(IPC_CHANNELS.AGENT_CLI_CHECK, forceRefresh),
   startAgentPty: (req: PtyStartRequest) =>
@@ -223,6 +261,20 @@ const api: ShowCodeAPI = {
   dockDetach: () => ipcRenderer.invoke(IPC_CHANNELS.DOCK_DETACH),
   openExternalUrl: (url: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.SHELL_OPEN_EXTERNAL, url),
+  onBackgroundOpenProject: (callback) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: BackgroundOpenProjectPayload
+    ) => {
+      callback(payload);
+    };
+    ipcRenderer.on(IPC_CHANNELS.BACKGROUND_OPEN_PROJECT, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.BACKGROUND_OPEN_PROJECT, handler);
+    };
+  },
+  testBackgroundNotification: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.BACKGROUND_TEST_NOTIFICATION),
 };
 
 contextBridge.exposeInMainWorld('showcode', api);

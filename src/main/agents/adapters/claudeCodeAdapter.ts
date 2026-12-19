@@ -55,11 +55,15 @@ export function findNewestClaudeSession(
 export function createClaudeCodeAdapter(
   getHelpers: () => ParserHelpers,
   onEvents: (events: ShowCodeEventInput[]) => void,
-  onStatusChange?: (state: AdapterState) => void
+  onStatusChange?: (state: AdapterState) => void,
+  onDirectoryActivity?: () => void,
+  projectsRoot = join(homedir(), '.claude', 'projects')
 ): JsonlSessionAdapter {
   return new JsonlSessionAdapter({
     scanIntervalMs: 1500,
-    findNewestFile: () => findNewestClaudeSession(),
+    watchRoots: [projectsRoot],
+    onDirectoryActivity,
+    findNewestFile: () => findNewestClaudeSession(projectsRoot),
     parseLine: (entry) => parseClaudeJsonlLine(entry, getHelpers()),
     isTurnStart: isClaudeTurnStart,
     onEvents,

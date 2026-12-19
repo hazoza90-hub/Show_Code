@@ -83,41 +83,41 @@ export const THEMES: Record<ThemeId, ShowCodeTheme> = {
     isLight: false,
     isHacker: true,
     cssVars: {
-      '--bg-app': '#010502',
-      '--bg-surface': '#040c06',
-      '--bg-elevated': '#07150a',
-      '--bg-editor': '#020603',
-      '--border': '#0e3b18',
-      '--text-primary': '#c9ffd5',
-      '--text-secondary': '#4ade80',
-      '--text-muted': '#1f7a38',
-      '--accent': '#00ff41',
-      '--accent-glow': 'rgba(0, 255, 65, 0.45)',
-      '--read-glow': '#22d3ee',
-      '--edit-add': '#00ff41',
-      '--edit-remove': '#ff3b3b',
-      '--gradient-from': '#052e16',
-      '--gradient-to': '#000000',
+      '--bg-app': '#060c09',
+      '--bg-surface': '#0a140f',
+      '--bg-elevated': '#101f17',
+      '--bg-editor': '#070f0b',
+      '--border': '#1c4230',
+      '--text-primary': '#d4f5df',
+      '--text-secondary': '#69c993',
+      '--text-muted': '#3b7a58',
+      '--accent': '#34d37a',
+      '--accent-glow': 'rgba(52, 211, 122, 0.28)',
+      '--read-glow': '#38bdf8',
+      '--edit-add': '#34d37a',
+      '--edit-remove': '#f06262',
+      '--gradient-from': '#0c2b1c',
+      '--gradient-to': '#040907',
     },
     monacoTheme: {
       base: 'vs-dark',
       inherit: true,
       rules: [
-        { token: 'comment', foreground: '1f7a38', fontStyle: 'italic' },
-        { token: 'keyword', foreground: '00ff41', fontStyle: 'bold' },
+        { token: 'comment', foreground: '3b7a58', fontStyle: 'italic' },
+        { token: 'keyword', foreground: '34d37a', fontStyle: 'bold' },
         { token: 'string', foreground: '86efac' },
-        { token: 'number', foreground: '22d3ee' },
-        { token: 'type', foreground: '4ade80' },
+        { token: 'number', foreground: '38bdf8' },
+        { token: 'type', foreground: '69c993' },
         { token: 'function', foreground: 'bbf7d0' },
       ],
       colors: {
-        'editor.background': '#020603',
-        'editor.foreground': '#a7f3d0',
-        'editor.lineHighlightBackground': '#071b0c',
-        'editorLineNumber.foreground': '#14532d',
-        'editorLineNumber.activeForeground': '#00ff41',
-        'editor.selectionBackground': '#00ff4133',
-        'editorCursor.foreground': '#00ff41',
+        'editor.background': '#070f0b',
+        'editor.foreground': '#c8eed5',
+        'editor.lineHighlightBackground': '#0e1f16',
+        'editorLineNumber.foreground': '#2d5c43',
+        'editorLineNumber.activeForeground': '#34d37a',
+        'editor.selectionBackground': '#34d37a2e',
+        'editorCursor.foreground': '#34d37a',
       },
     },
   },
@@ -493,25 +493,83 @@ export const THEMES: Record<ThemeId, ShowCodeTheme> = {
 
 export const THEME_LIST: ShowCodeTheme[] = Object.values(THEMES);
 
+const WORLD_GRID_RED_VARS: Record<string, string> = {
+  '--bg-app': '#070203',
+  '--bg-surface': '#110406',
+  '--bg-elevated': '#1d070a',
+  '--bg-editor': '#050102',
+  '--border': '#4e1319',
+  '--text-primary': '#ffe6e6',
+  '--text-secondary': '#f0a3a8',
+  '--text-muted': '#a3585e',
+  '--accent': '#ff3333',
+  '--accent-hover': '#ff5555',
+  '--accent-glow': 'rgba(255, 51, 51, 0.36)',
+  '--edit-add': '#ff9e9e',
+  '--edit-remove': '#ff2626',
+  '--read-glow': '#ff7575',
+  '--scrollbar-thumb': '#5e171f',
+};
+
+const CINEMA_SOFT_GREEN_VARS: Record<string, string> = {
+  '--bg-app': '#040a07',
+  '--bg-surface': '#08130d',
+  '--bg-elevated': '#0d1e15',
+  '--bg-editor': '#030805',
+  '--border': '#1a422d',
+  '--text-primary': '#ccefd9',
+  '--text-secondary': '#6bbf8e',
+  '--text-muted': '#3a7554',
+  '--accent': '#2db86c',
+  '--accent-hover': '#45cc82',
+  '--accent-glow': 'rgba(45, 184, 108, 0.28)',
+  '--edit-add': '#7de2a7',
+  '--edit-remove': '#ef5b5b',
+  '--read-glow': '#5bc7a5',
+  '--scrollbar-thumb': '#1f5036',
+};
+
+export type CinemaThemeOverride = 'none' | 'red' | 'green';
+
 export function applyThemeToDocument(
   themeId: ThemeId,
   scanlinesEnabled = true,
-  hackerModeEnabled = false
+  hackerModeEnabled = false,
+  hackerRainMode: 'side-panel' | 'background' = 'side-panel',
+  forceWorldGridRed: boolean | CinemaThemeOverride = false
 ): void {
   if (typeof document === 'undefined') return;
   const theme = THEMES[themeId] ?? THEMES['obsidian-dark'];
   const root = document.documentElement;
+  const override: CinemaThemeOverride =
+    forceWorldGridRed === true
+      ? 'red'
+      : forceWorldGridRed === false
+        ? 'none'
+        : forceWorldGridRed;
 
   for (const [key, value] of Object.entries(theme.cssVars)) {
     root.style.setProperty(key, value);
   }
+  if (override === 'red') {
+    for (const [key, value] of Object.entries(WORLD_GRID_RED_VARS)) {
+      root.style.setProperty(key, value);
+    }
+  } else if (override === 'green') {
+    for (const [key, value] of Object.entries(CINEMA_SOFT_GREEN_VARS)) {
+      root.style.setProperty(key, value);
+    }
+  }
 
   root.setAttribute('data-theme', theme.id);
-  root.setAttribute('data-hacker', theme.isHacker ? 'true' : 'false');
+  root.setAttribute('data-hacker', theme.isHacker || override !== 'none' ? 'true' : 'false');
   root.setAttribute('data-hacker-mode', hackerModeEnabled ? 'true' : 'false');
+  root.setAttribute('data-hacker-world-red', override === 'red' ? 'true' : 'false');
+  root.setAttribute('data-hacker-cinema-theme', override);
+  root.setAttribute('data-hacker-rain', hackerRainMode);
   root.setAttribute(
     'data-scanlines',
     (theme.isHacker || hackerModeEnabled) && scanlinesEnabled ? 'true' : 'false'
   );
-  root.setAttribute('data-color-scheme', theme.isLight ? 'light' : 'dark');
+  root.setAttribute('data-color-scheme', override !== 'none' ? 'dark' : theme.isLight ? 'light' : 'dark');
 }

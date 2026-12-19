@@ -2,11 +2,17 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
+  Cpu,
+  Download,
+  ExternalLink,
+  EyeOff,
   FileCode2,
   FilePlus2,
   Info,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -17,8 +23,12 @@ import type {
   CodeGuardCategory,
   CodeGuardIssue,
   CodeGuardSeverity,
+  DeepCheckToolId,
 } from '../../../../shared/types/ipc';
-import type { CodeGuardPromptLanguage } from '../../../../shared/types/settings';
+import type {
+  CodeGuardIgnoredEntry,
+  CodeGuardPromptLanguage,
+} from '../../../../shared/types/settings';
 import { useAppStore } from '../../store/useAppStore';
 import { useTranslation } from '../../i18n/useTranslation';
 import { buildCodeGuardFixPrompt } from '../../lib/codeGuardPrompt';
@@ -33,11 +43,24 @@ export function CodeGuardView() {
   const codeGuardReport = useAppStore((s) => s.codeGuardReport);
   const codeGuardLoading = useAppStore((s) => s.codeGuardLoading);
   const codeGuardFocusFile = useAppStore((s) => s.codeGuardFocusFile);
+  const fileChanges = useAppStore((s) => s.fileChanges);
+  const tabs = useAppStore((s) => s.tabs);
   const closeCodeGuard = useAppStore((s) => s.closeCodeGuard);
   const refreshCodeGuardReport = useAppStore((s) => s.refreshCodeGuardReport);
+  const deepCheckReport = useAppStore((s) => s.deepCheckReport);
+  const deepCheckRunning = useAppStore((s) => s.deepCheckRunning);
+  const deepCheckInstalling = useAppStore((s) => s.deepCheckInstalling);
+  const deepCheckInstallLogs = useAppStore((s) => s.deepCheckInstallLogs);
+  const deepCheckInstallOutcome = useAppStore((s) => s.deepCheckInstallOutcome);
+  const runDeepCodeGuard = useAppStore((s) => s.runDeepCodeGuard);
+  const installDeepCodeGuardTool = useAppStore((s) => s.installDeepCodeGuardTool);
+  const cancelDeepCodeGuardInstall = useAppStore((s) => s.cancelDeepCodeGuardInstall);
   const jumpToFileLine = useAppStore((s) => s.jumpToFileLine);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
 
+  const [scopeFilter, setScopeFilter] = useState<'all' | 'session'>('all');
+  const [showIgnoredPanel, setShowIgnoredPanel] = useState(false);
+  const [confirmInstallToolId, setConfirmInstallToolId] = useState<DeepCheckToolId | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<CodeGuardCategory | 'all'>('all');
   const [severityFilter, setSeverityFilter] = useState<CodeGuardSeverity | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -53,12 +76,55 @@ export function CodeGuardView() {
   }, [codeGuardFocusFile]);
 
   const privacy = settings.studio.privacyMasking;
-  const allIssues = codeGuardReport?.issues ?? [];
+  const allIssues = useMemo(() => {
+    const deep = deepCheckReport?.issues ?? [];
+    const staticItems = codeGuardReport?.issues ?? [];
+    const sevRank: Record<CodeGuardSeverity, number> = { error: 0, warning: 1, info: 2 };
+    return [...deep, ...staticItems].sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
+  }, [deepCheckReport?.issues, codeGuardReport?.issues]);
+  const ignoredIssues = codeGuardReport?.ignoredIssues ?? [];
+
+  const sessionTouchedPaths = useMemo(() => {
+    const set = new Set<string>();
+    for (const fp of Object.keys(fileChanges)) {
+      set.add(normalizePathForMatch(fp));
+    }
+    for (const tb of tabs) {
+      if (tb.mode === 'edit') {
+        set.add(normalizePathForMatch(tb.filePath));
+      }
+    }
+    return set;
+  }, [fileChanges, tabs]);
+
+  const sessionIssues = useMemo(() => {
+    if (sessionTouchedPaths.size === 0) return [];
+    return allIssues.filter((iss) => sessionTouchedPaths.has(normalizePathForMatch(iss.filePath)));
+  }, [allIssues, sessionTouchedPaths]);
+
+  const scopedIssues = scopeFilter === 'session' ? sessionIssues : allIssues;
+
+  const scopedCounts = useMemo(() => {
+    const out = {
+      error: 0,
+      warning: 0,
+      info: 0,
+      security: 0,
+      reliability: 0,
+      architecture: 0,
+      hygiene: 0,
+    };
+    for (const iss of scopedIssues) {
+      out[iss.severity] += 1;
+      out[iss.category] += 1;
+    }
+    return out;
+  }, [scopedIssues]);
 
   const filteredIssues = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const normFocus = focusFileOnly ? normalizePathForMatch(focusFileOnly) : null;
-    return allIssues.filter((iss) => {
+    return scopedIssues.filter((iss) => {
       if (normFocus && normalizePathForMatch(iss.filePath) !== normFocus) return false;
       if (categoryFilter !== 'all' && iss.category !== categoryFilter) return false;
       if (severityFilter !== 'all' && iss.severity !== severityFilter) return false;
@@ -69,7 +135,35 @@ export function CodeGuardView() {
       }
       return true;
     });
-  }, [allIssues, focusFileOnly, categoryFilter, severityFilter, searchQuery]);
+  }, [scopedIssues, focusFileOnly, categoryFilter, severityFilter, searchQuery]);
+
+  const handleIgnoreIssue = async (iss: CodeGuardIssue) => {
+    if (!workspacePath || !window.showcode?.ignoreCodeGuardIssue) return;
+    const res = await window.showcode.ignoreCodeGuardIssue(
+      workspacePath,
+      iss.ruleId,
+      iss.relativePath
+    );
+    setRulesFileMsg(res.message);
+    if (res.ok) {
+      await refreshCodeGuardReport();
+    }
+    setTimeout(() => setRulesFileMsg(null), 2600);
+  };
+
+  const handleUnignoreIssue = async (entry: CodeGuardIgnoredEntry) => {
+    if (!workspacePath || !window.showcode?.unignoreCodeGuardIssue) return;
+    const res = await window.showcode.unignoreCodeGuardIssue(
+      workspacePath,
+      entry.ruleId,
+      entry.relativePath
+    );
+    setRulesFileMsg(res.message);
+    if (res.ok) {
+      await refreshCodeGuardReport();
+    }
+    setTimeout(() => setRulesFileMsg(null), 2600);
+  };
 
   const copyIssuesPrompt = async (items: CodeGuardIssue[], badgeKey: string) => {
     if (items.length === 0) return;
@@ -219,7 +313,7 @@ export function CodeGuardView() {
               <span>
                 {copiedId === '__all__'
                   ? t('codeGuardCopiedBtn')
-                  : `${t('codeGuardCopyAllPromptBtn')} (${Math.min(30, filteredIssues.length)})`}
+                  : `${t('codeGuardCopyAllPromptBtn')} (${Math.min(50, filteredIssues.length)})`}
               </span>
             </button>
           )}
@@ -253,6 +347,22 @@ export function CodeGuardView() {
             title={t('settingsTooltip')}
           >
             <Sliders className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            disabled={deepCheckRunning || !workspacePath}
+            onClick={() => void runDeepCodeGuard()}
+            className="flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"
+            style={{
+              backgroundColor: 'rgba(168, 85, 247, 0.14)',
+              borderColor: 'rgba(168, 85, 247, 0.45)',
+              color: '#c084fc',
+            }}
+            title={t('codeGuardDeepCheckTooltip')}
+          >
+            <Cpu className={`h-3.5 w-3.5 ${deepCheckRunning ? 'animate-spin' : ''}`} />
+            <span>{deepCheckRunning ? t('codeGuardDeepRunning') : t('codeGuardDeepCheckBtn')}</span>
           </button>
 
           <button
@@ -295,6 +405,239 @@ export function CodeGuardView() {
         </div>
       )}
 
+      {/* Deep Language Tool Checks Status & Missing-Tool Installer */}
+      {deepCheckReport && (
+        <div
+          className="space-y-2 border-b px-4 py-2 text-[11px]"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--bg-surface) 92%, #a855f7 8%)',
+            borderColor: 'var(--border)',
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="flex items-center gap-1 font-bold" style={{ color: '#c084fc' }}>
+              <Cpu className="h-3.5 w-3.5" />
+              <span>{t('codeGuardDeepToolsTitle')}</span>
+            </span>
+            {deepCheckReport.tools.length === 0 ? (
+              <span style={{ color: 'var(--text-muted)' }}>{t('codeGuardDeepNoTools')}</span>
+            ) : (
+              deepCheckReport.tools.map((tool) => {
+                const res = deepCheckReport.results.find((r) => r.toolId === tool.id);
+                const status = !tool.installed ? 'missing' : res?.status ?? 'passed';
+                const pillColor =
+                  status === 'passed'
+                    ? 'var(--edit-add)'
+                    : status === 'issues'
+                      ? '#f59e0b'
+                      : status === 'missing'
+                        ? '#c084fc'
+                        : 'var(--edit-remove)';
+                return (
+                  <span
+                    key={tool.id}
+                    className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px]"
+                    style={{
+                      borderColor: pillColor,
+                      color: pillColor,
+                      backgroundColor: 'var(--bg-app)',
+                    }}
+                    title={tool.version ? `${tool.version} · ${tool.checkCommandLabel}` : tool.checkCommandLabel}
+                  >
+                    {status === 'passed' && <CheckCircle2 className="h-2.5 w-2.5" />}
+                    {status === 'issues' && <AlertTriangle className="h-2.5 w-2.5" />}
+                    {status === 'missing' && <Download className="h-2.5 w-2.5" />}
+                    {status === 'error' && <ShieldAlert className="h-2.5 w-2.5" />}
+                    <span>{tool.name}</span>
+                    <span className="opacity-80">
+                      {status === 'passed'
+                        ? t('codeGuardDeepPassed')
+                        : status === 'issues'
+                          ? `${res?.issueCount ?? 0} ${t('codeGuardDeepIssuesSuffix')}`
+                          : status === 'missing'
+                            ? t('codeGuardDeepMissing')
+                            : t('codeGuardDeepError')}
+                    </span>
+                  </span>
+                );
+              })
+            )}
+          </div>
+
+          {deepCheckReport.tools
+            .filter((tool) => !tool.installed || deepCheckInstalling[tool.id] || deepCheckInstallOutcome[tool.id])
+            .map((tool) => {
+              const installing = Boolean(deepCheckInstalling[tool.id]);
+              const logs = deepCheckInstallLogs[tool.id] ?? [];
+              const outcome = deepCheckInstallOutcome[tool.id];
+              const confirming = confirmInstallToolId === tool.id;
+              return (
+                <div
+                  key={`inst_${tool.id}`}
+                  className="rounded-lg border p-2.5 text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--bg-app)',
+                    borderColor: outcome?.verified
+                      ? 'var(--edit-add)'
+                      : 'rgba(168, 85, 247, 0.4)',
+                  }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                        <span style={{ color: 'var(--text-primary)' }}>{tool.name}</span>
+                        <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                          ({tool.reason})
+                        </span>
+                        {!outcome?.verified && !tool.installed && (
+                          <span style={{ color: '#c084fc' }}>{t('codeGuardDeepMissingTitle')}</span>
+                        )}
+                        {outcome?.verified && (
+                          <span style={{ color: 'var(--edit-add)' }}>
+                            ✓ {t('codeGuardDeepVerified')} {outcome.version ? `(${outcome.version})` : ''}
+                          </span>
+                        )}
+                        {outcome && !outcome.verified && !outcome.cancelled && (
+                          <span style={{ color: 'var(--edit-remove)' }}>
+                            {t('codeGuardDeepNotVerified')}
+                          </span>
+                        )}
+                      </div>
+                      {tool.installCommand && (
+                        <code
+                          dir="ltr"
+                          className="block truncate rounded px-1.5 py-0.5 font-mono text-[10px]"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          $ {tool.installCommand}
+                        </code>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {installing ? (
+                        <button
+                          type="button"
+                          onClick={() => void cancelDeepCodeGuardInstall(tool.id)}
+                          className="rounded border px-2 py-1 text-[10px] font-semibold"
+                          style={{
+                            borderColor: 'var(--edit-remove)',
+                            color: 'var(--edit-remove)',
+                            backgroundColor: 'var(--bg-surface)',
+                          }}
+                        >
+                          {t('codeGuardDeepCancelBtn')}
+                        </button>
+                      ) : outcome?.verified || tool.installed ? (
+                        <button
+                          type="button"
+                          onClick={() => void runDeepCodeGuard([tool.id])}
+                          className="flex items-center gap-1 rounded border px-2 py-1 text-[10px] font-semibold text-white"
+                          style={{
+                            backgroundColor: 'var(--edit-add)',
+                            borderColor: 'var(--edit-add)',
+                          }}
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          <span>{t('codeGuardDeepRecheckBtn')}</span>
+                        </button>
+                      ) : tool.canAutoInstall && confirming ? (
+                        <>
+                          <span className="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                            {t('codeGuardDeepConfirmTitle')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmInstallToolId(null);
+                              void installDeepCodeGuardTool(tool.id);
+                            }}
+                            className="rounded border px-2 py-1 text-[10px] font-semibold text-white"
+                            style={{
+                              backgroundColor: 'var(--accent)',
+                              borderColor: 'var(--accent)',
+                            }}
+                          >
+                            {t('codeGuardDeepInstallBtn')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmInstallToolId(null)}
+                            className="rounded border px-2 py-1 text-[10px]"
+                            style={{
+                              borderColor: 'var(--border)',
+                              color: 'var(--text-secondary)',
+                            }}
+                          >
+                            {t('codeGuardDeepCancelBtn')}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          {tool.canAutoInstall && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmInstallToolId(tool.id)}
+                              className="flex items-center gap-1 rounded border px-2 py-1 text-[10px] font-semibold text-white"
+                              style={{
+                                backgroundColor: '#9333ea',
+                                borderColor: '#9333ea',
+                              }}
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>{t('codeGuardDeepInstallBtn')}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void runDeepCodeGuard([tool.id])}
+                            className="rounded border px-2 py-1 text-[10px] font-semibold"
+                            style={{
+                              borderColor: 'var(--border)',
+                              color: 'var(--text-secondary)',
+                            }}
+                          >
+                            {t('codeGuardDeepRecheckBtn')}
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void window.showcode?.openExternalUrl(tool.docsUrl)}
+                        className="flex items-center gap-1 rounded border px-2 py-1 text-[10px]"
+                        style={{
+                          borderColor: 'var(--border)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <ExternalLink className="h-2.5 w-2.5" />
+                        <span>{t('codeGuardDeepDocsBtn')}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {logs.length > 0 && (
+                    <pre
+                      dir="ltr"
+                      className="mt-2 max-h-28 overflow-auto rounded border p-2 font-mono text-[10px] leading-snug"
+                      style={{
+                        backgroundColor: '#05070c',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      {logs.join('\n')}
+                    </pre>
+                  )}
+                </div>
+              );
+            })}
+        </div>
+      )}
+
       {/* Filter & Summary Bar */}
       <div
         className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[11px]"
@@ -304,28 +647,79 @@ export function CodeGuardView() {
         }}
       >
         <div className="flex flex-wrap items-center gap-1.5">
+          {/* Scope Toggle: All Project (default) vs Session Changes Only */}
+          <div
+            className="flex items-center overflow-hidden rounded-md border text-[10px] font-semibold"
+            style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
+          >
+            <button
+              type="button"
+              onClick={() => setScopeFilter('all')}
+              className="flex items-center gap-1 px-2 py-0.5 transition-colors"
+              style={{
+                backgroundColor: scopeFilter === 'all' ? 'var(--accent)' : 'transparent',
+                color: scopeFilter === 'all' ? '#ffffff' : 'var(--text-secondary)',
+              }}
+            >
+              <span>{t('codeGuardScopeAll')}</span>
+              <span className="font-mono opacity-80">{allIssues.length}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setScopeFilter('session')}
+              className="flex items-center gap-1 border-s px-2 py-0.5 transition-colors"
+              style={{
+                borderColor: 'var(--border)',
+                backgroundColor: scopeFilter === 'session' ? 'var(--accent)' : 'transparent',
+                color: scopeFilter === 'session' ? '#ffffff' : 'var(--text-secondary)',
+              }}
+            >
+              <span>{t('codeGuardScopeSession')}</span>
+              <span className="font-mono opacity-80">{sessionIssues.length}</span>
+            </button>
+          </div>
+
+          {ignoredIssues.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowIgnoredPanel((prev) => !prev)}
+              className="flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors"
+              style={{
+                backgroundColor: showIgnoredPanel ? 'var(--bg-elevated)' : 'var(--bg-surface)',
+                borderColor: showIgnoredPanel ? 'var(--accent)' : 'var(--border)',
+                color: showIgnoredPanel ? 'var(--accent)' : 'var(--text-secondary)',
+              }}
+            >
+              <EyeOff className="h-3 w-3" />
+              <span>{t('codeGuardIgnoredTab')}</span>
+              <span className="font-mono opacity-80">{ignoredIssues.length}</span>
+            </button>
+          )}
+
+          <span className="mx-0.5 opacity-30">|</span>
+
           {(
             [
-              { id: 'all', label: t('codeGuardFilterAll'), count: allIssues.length },
+              { id: 'all', label: t('codeGuardFilterAll'), count: scopedIssues.length },
               {
                 id: 'security',
                 label: t('codeGuardCatSecurity'),
-                count: codeGuardReport?.counts.byCategory.security ?? 0,
+                count: scopedCounts.security,
               },
               {
                 id: 'reliability',
                 label: t('codeGuardCatReliability'),
-                count: codeGuardReport?.counts.byCategory.reliability ?? 0,
+                count: scopedCounts.reliability,
               },
               {
                 id: 'architecture',
                 label: t('codeGuardCatArchitecture'),
-                count: codeGuardReport?.counts.byCategory.architecture ?? 0,
+                count: scopedCounts.architecture,
               },
               {
                 id: 'hygiene',
                 label: t('codeGuardCatHygiene'),
-                count: codeGuardReport?.counts.byCategory.hygiene ?? 0,
+                count: scopedCounts.hygiene,
               },
             ] as Array<{ id: CodeGuardCategory | 'all'; label: string; count: number }>
           ).map((cat) => (
@@ -368,10 +762,10 @@ export function CodeGuardView() {
                 {sev === 'all'
                   ? t('codeGuardFilterAll')
                   : sev === 'error'
-                    ? `${t('codeGuardSevError')} (${codeGuardReport?.counts.error ?? 0})`
+                    ? `${t('codeGuardSevError')} (${scopedCounts.error})`
                     : sev === 'warning'
-                      ? `${t('codeGuardSevWarning')} (${codeGuardReport?.counts.warning ?? 0})`
-                      : `${t('codeGuardSevInfo')} (${codeGuardReport?.counts.info ?? 0})`}
+                      ? `${t('codeGuardSevWarning')} (${scopedCounts.warning})`
+                      : `${t('codeGuardSevInfo')} (${scopedCounts.info})`}
               </button>
             )
           )}
@@ -423,6 +817,62 @@ export function CodeGuardView() {
         </div>
       </div>
 
+      {/* Ignored Issues Management Panel */}
+      {showIgnoredPanel && ignoredIssues.length > 0 && (
+        <div
+          className="border-b px-4 py-2.5 text-[11px]"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border)',
+          }}
+        >
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+              {t('codeGuardIgnoredHint')}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowIgnoredPanel(false)}
+              className="rounded p-0.5 opacity-70 hover:opacity-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="max-h-36 space-y-1 overflow-y-auto">
+            {ignoredIssues.map((entry) => (
+              <div
+                key={`${entry.ruleId}:${entry.relativePath}`}
+                className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1"
+                style={{
+                  backgroundColor: 'var(--bg-app)',
+                  borderColor: 'var(--border)',
+                }}
+              >
+                <div className="flex min-w-0 items-center gap-2 font-mono text-[10px]">
+                  <span style={{ color: 'var(--accent)' }}>{entry.ruleId}</span>
+                  <span className="truncate" dir="ltr" style={{ color: 'var(--text-secondary)' }}>
+                    {maskPath(entry.relativePath, privacy)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleUnignoreIssue(entry)}
+                  className="flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold hover:opacity-90"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--edit-add)',
+                  }}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>{t('codeGuardRestoreBtn')}</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Body */}
       <div className="flex-1 overflow-y-auto p-4">
         {!workspacePath ? (
@@ -452,10 +902,26 @@ export function CodeGuardView() {
               className="mx-auto mb-2 h-8 w-8"
               style={{ color: 'var(--edit-add)' }}
             />
-            <div className="text-sm font-bold">{t('codeGuardCleanTitle')}</div>
-            <div className="mt-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
-              {t('codeGuardCleanDesc')}
+            <div className="text-sm font-bold">
+              {scopeFilter === 'session' ? t('codeGuardSessionCleanTitle') : t('codeGuardCleanTitle')}
             </div>
+            <div className="mt-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
+              {scopeFilter === 'session' ? t('codeGuardSessionCleanDesc') : t('codeGuardCleanDesc')}
+            </div>
+            {scopeFilter === 'session' && allIssues.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setScopeFilter('all')}
+                className="mt-3 rounded-md border px-3 py-1 text-[11px] font-semibold hover:opacity-90"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--accent)',
+                  color: 'var(--accent)',
+                }}
+              >
+                {t('codeGuardScopeAll')} ({allIssues.length})
+              </button>
+            )}
           </div>
         ) : (
           <div className="space-y-2.5">
@@ -486,6 +952,22 @@ export function CodeGuardView() {
                           <SevIcon className="h-3 w-3" />
                           {iss.severity}
                         </span>
+                        {iss.source === 'deep' && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold"
+                            style={{
+                              color: '#c084fc',
+                              backgroundColor: 'rgba(168, 85, 247, 0.16)',
+                              border: '1px solid rgba(168, 85, 247, 0.42)',
+                            }}
+                          >
+                            <Cpu className="h-2.5 w-2.5" />
+                            <span>
+                              {t('codeGuardDeepBadge')}
+                              {iss.toolName ? ` · ${iss.toolName}` : ''}
+                            </span>
+                          </span>
+                        )}
                         <span
                           className="rounded px-1.5 py-0.5 font-mono text-[10px]"
                           style={{
@@ -493,7 +975,7 @@ export function CodeGuardView() {
                             color: 'var(--text-muted)',
                           }}
                         >
-                          {iss.ruleId}
+                          {iss.source === 'deep' && iss.diagnosticCode ? iss.diagnosticCode : iss.ruleId}
                         </span>
                         <button
                           type="button"
@@ -528,25 +1010,43 @@ export function CodeGuardView() {
                       )}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => void copyIssuesPrompt([iss], iss.id)}
-                      className="flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[10px] font-semibold hover:opacity-90"
-                      style={{
-                        backgroundColor: isCopyDone ? 'var(--accent)' : 'var(--bg-elevated)',
-                        borderColor: isCopyDone ? 'var(--accent)' : 'var(--border)',
-                        color: isCopyDone ? '#ffffff' : 'var(--text-primary)',
-                      }}
-                    >
-                      {isCopyDone ? (
-                        <Check className="h-3 w-3" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {iss.source !== 'deep' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleIgnoreIssue(iss)}
+                          className="flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[10px] font-semibold opacity-80 hover:opacity-100"
+                          style={{
+                            backgroundColor: 'var(--bg-app)',
+                            borderColor: 'var(--border)',
+                            color: 'var(--text-secondary)',
+                          }}
+                          title={t('codeGuardIgnoredHint')}
+                        >
+                          <EyeOff className="h-3 w-3" />
+                          <span>{t('codeGuardIgnoreBtn')}</span>
+                        </button>
                       )}
-                      <span>
-                        {isCopyDone ? t('codeGuardCopiedBtn') : t('codeGuardCopyIssuePromptBtn')}
-                      </span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => void copyIssuesPrompt([iss], iss.id)}
+                        className="flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[10px] font-semibold hover:opacity-90"
+                        style={{
+                          backgroundColor: isCopyDone ? 'var(--accent)' : 'var(--bg-elevated)',
+                          borderColor: isCopyDone ? 'var(--accent)' : 'var(--border)',
+                          color: isCopyDone ? '#ffffff' : 'var(--text-primary)',
+                        }}
+                      >
+                        {isCopyDone ? (
+                          <Check className="h-3 w-3" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        <span>
+                          {isCopyDone ? t('codeGuardCopiedBtn') : t('codeGuardCopyIssuePromptBtn')}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               );

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -59,7 +59,7 @@ interface ExpandCommand {
   seq: number;
 }
 
-function TreeItem({
+const TreeItem = memo(function TreeItem({
   node,
   depth = 0,
   expandCommand,
@@ -148,7 +148,7 @@ function TreeItem({
       )}
     </div>
   );
-}
+});
 
 type ChangeStatusFilter = 'all' | 'created' | 'modified' | 'deleted';
 

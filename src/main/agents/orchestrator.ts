@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
-import type { AgentKind, ShowCodeEvent, ShowCodeEventInput } from '../../shared/types/events.ts';
+import type { AgentKind, AgentStatusState, ShowCodeEvent, ShowCodeEventInput } from '../../shared/types/events.ts';
 import type {
   AdapterRuntimeStatus,
   AdapterState,
@@ -20,9 +20,14 @@ import {
   isUnsafeWorkspaceRoot,
   normalizePathKey,
   safeReadTextFile,
-  scanWorkspaceTree,
   shouldAcceptFsEvent,
 } from './fileSnapshotCache.ts';
+import { analysisWorkerClient } from './analysisWorkerClient.ts';
+import {
+  parseSessionHistoryEvents,
+  type ParsedSessionHistory,
+} from './sessionHistoryParser.ts';
+import { sessionWorkerClient } from './sessionWorkerClient.ts';
 import {
   countLineDiff,
   createDefaultParserHelpers,
@@ -113,9 +118,14 @@ export class AgentOrchestrator {
   private localServer: LocalEventServer | null = null;
   private readonly localRecorder: LocalSessionRecorder;
   private discoveryTimer: NodeJS.Timeout | null = null;
+  private discoveryDebounceTimer: NodeJS.Timeout | null = null;
+  private discoveryInFlight = false;
+  private discoveryPendingRerun = false;
 
   private activeWorkspace: string | null = null;
   private activeAgent: AgentKind | null = null;
+  private activeAgentBusyInCurrentWorkspace = false;
+  private workspaceSelectSeq = 0;
   private pinnedSessionId: string | null = null;
   private readonly lastWorkspaceByAgent = new Map<AgentKind, string>();
   private readonly lastPromptEmitAt = new Map<string, number>();
@@ -217,8 +227,7 @@ export class AgentOrchestrator {
     }
   }
 
-  private refreshDiscoveredSessions(forceEmit = false): void {
-    const found = discoverAllSessions();
+  private applyDiscoveredSessions(found: DiscoveredSession[], forceEmit = false): void {
     this.registerSessions(found);
     const signature = found
       .map((s) => `${s.id}|${s.workspacePath ?? ''}|${s.isLive ? 1 : 0}|${Math.floor(s.lastActiveAt / 1000)}`)
@@ -231,6 +240,38 @@ export class AgentOrchestrator {
         listener(found);
       }
     }
+  }
+
+  private refreshDiscoveredSessions(forceEmit = false): void {
+    this.applyDiscoveredSessions(discoverAllSessions(), forceEmit);
+  }
+
+  private async refreshDiscoveredSessionsAsync(forceEmit = false): Promise<void> {
+    if (this.discoveryInFlight) {
+      this.discoveryPendingRerun = true;
+      return;
+    }
+    this.discoveryInFlight = true;
+    try {
+      const found = await sessionWorkerClient.discoverAllSessions();
+      this.applyDiscoveredSessions(found, forceEmit);
+    } catch {
+      // Keep previous session list on transient worker errors
+    } finally {
+      this.discoveryInFlight = false;
+      if (this.discoveryPendingRerun) {
+        this.discoveryPendingRerun = false;
+        this.scheduleSessionDiscovery(200);
+      }
+    }
+  }
+
+  private scheduleSessionDiscovery(delayMs = 350): void {
+    if (this.discoveryDebounceTimer) clearTimeout(this.discoveryDebounceTimer);
+    this.discoveryDebounceTimer = setTimeout(() => {
+      this.discoveryDebounceTimer = null;
+      void this.refreshDiscoveredSessionsAsync(false);
+    }, delayMs);
   }
 
   async start(settings: AppSettings): Promise<void> {
@@ -254,11 +295,13 @@ export class AgentOrchestrator {
 
     await this.applySettings(settings);
 
-    this.refreshDiscoveredSessions(true);
+    void this.refreshDiscoveredSessionsAsync(true);
     if (!this.discoveryTimer) {
+      // Event-driven fs.watch adapters trigger instant debounced discovery; this slow off-thread
+      // fallback keeps idle CPU near 0% while catching rare missed OS events.
       this.discoveryTimer = setInterval(() => {
-        this.refreshDiscoveredSessions(false);
-      }, 4000);
+        void this.refreshDiscoveredSessionsAsync(false);
+      }, 8000);
     }
   }
 
@@ -320,7 +363,8 @@ export class AgentOrchestrator {
         createAntigravityAdapter(
           () => createDefaultParserHelpers(this.cache, this.activeWorkspace),
           (events) => this.handleIncomingEvents(events, 'antigravity'),
-          (s) => this.updateAdapterState('antigravity', s)
+          (s) => this.updateAdapterState('antigravity', s),
+          () => this.scheduleSessionDiscovery()
         )
     );
 
@@ -331,7 +375,8 @@ export class AgentOrchestrator {
         createClaudeCodeAdapter(
           () => createDefaultParserHelpers(this.cache, this.activeWorkspace),
           (events) => this.handleIncomingEvents(events, 'claude-code'),
-          (s) => this.updateAdapterState('claudeCode', s)
+          (s) => this.updateAdapterState('claudeCode', s),
+          () => this.scheduleSessionDiscovery()
         )
     );
 
@@ -342,7 +387,8 @@ export class AgentOrchestrator {
         createCodexAdapter(
           () => createDefaultParserHelpers(this.cache, this.activeWorkspace),
           (events) => this.handleIncomingEvents(events, 'codex'),
-          (s) => this.updateAdapterState('codex', s)
+          (s) => this.updateAdapterState('codex', s),
+          () => this.scheduleSessionDiscovery()
         )
     );
 
@@ -437,6 +483,13 @@ export class AgentOrchestrator {
   listWorkspaceSessions(workspacePath: string): DiscoveredSession[] {
     if (!workspacePath) return [];
     const found = discoverSessionsForWorkspace(workspacePath);
+    this.registerSessions(found);
+    return found;
+  }
+
+  async listWorkspaceSessionsAsync(workspacePath: string): Promise<DiscoveredSession[]> {
+    if (!workspacePath) return [];
+    const found = await sessionWorkerClient.discoverWorkspaceSessions(workspacePath);
     this.registerSessions(found);
     return found;
   }
@@ -658,12 +711,7 @@ export class AgentOrchestrator {
     );
   }
 
-  loadSessionHistory(
-    sessionId: string,
-    mode: SessionLoadMode = 'last-3-turns',
-    replayAnimated = false,
-    turnIndex?: number
-  ): SessionLoadResult {
+  private prepareSessionForLoad(sessionId: string): DiscoveredSession | null {
     let session =
       this.sessionRegistry.get(sessionId) ??
       this.discoveredSessions.find((s) => s.id === sessionId);
@@ -673,18 +721,7 @@ export class AgentOrchestrator {
         this.sessionRegistry.get(sessionId) ??
         this.discoveredSessions.find((s) => s.id === sessionId);
     }
-
-    if (!session) {
-      return {
-        ok: false,
-        sessionId,
-        mode,
-        totalTurns: 0,
-        loadedTurns: 0,
-        hasMoreTurns: false,
-        eventCount: 0,
-      };
-    }
+    if (!session) return null;
 
     this.pinnedSessionId = sessionId;
     this.activeAgent = session.agent;
@@ -707,122 +744,71 @@ export class AgentOrchestrator {
 
     // Pin the matching adapter to continue tailing live from the end without double-hydrating
     this.pinMatchingAdapter(session, false);
+    return session;
+  }
 
-    const helpers = createDefaultParserHelpers(this.cache, this.activeWorkspace);
-    let parsedEvents: ShowCodeEventInput[] = [];
-    let totalTurns = 0;
-    let loadedTurns = 0;
-    let hasMoreTurns = false;
-    let loadedTurnIndex: number | undefined = mode === 'single-turn' ? turnIndex : undefined;
-
-    if (session.agent === 'opencode' || session.agent === 'zcode') {
-      const loc = parseSqliteSessionLocator(session.sessionFilePath);
-      if (loc) {
-        const res = loadOpenCodeSessionEvents(
-          session.agent,
-          loc.dbPath,
-          loc.sessionId,
-          mode,
-          helpers,
-          turnIndex
-        );
-        parsedEvents = res.events;
-        totalTurns = res.totalTurns;
-        loadedTurns = res.loadedTurns;
-        hasMoreTurns = totalTurns > loadedTurns;
-      }
-    } else if (session.agent === 'hermes') {
-      const loc = parseSqliteSessionLocator(session.sessionFilePath);
-      if (loc) {
-        const res = loadHermesSessionEvents(loc.dbPath, loc.sessionId, mode, helpers, turnIndex);
-        parsedEvents = res.events;
-        totalTurns = res.totalTurns;
-        loadedTurns = res.loadedTurns;
-        hasMoreTurns = totalTurns > loadedTurns;
-      }
-    } else if (session.agent === 'zadloop') {
-      const res = loadZadLoopSessionEvents(session.sessionFilePath, mode, helpers, turnIndex);
-      parsedEvents = res.events;
-      totalTurns = res.totalTurns;
-      loadedTurns = res.loadedTurns;
-      hasMoreTurns = totalTurns > loadedTurns;
-    } else {
-      const isTurnStart =
-        session.agent === 'antigravity'
-          ? isAntigravityTurnStart
-          : session.agent === 'claude-code'
-            ? isClaudeTurnStart
-            : session.agent === 'vscode' || session.agent === 'universal-fs'
-              ? isLocalRecordedTurnStart
-              : isCodexTurnStart;
-      const parseEntry =
-        session.agent === 'antigravity'
-          ? (entry: unknown) => parseAntigravityLine(entry, helpers)
-          : session.agent === 'claude-code'
-            ? (entry: unknown) => parseClaudeJsonlLine(entry, helpers)
-            : session.agent === 'vscode' || session.agent === 'universal-fs'
-              ? (entry: unknown) => parseLocalRecordedLine(entry)
-              : (entry: unknown) => parseCodexJsonlLine(entry, helpers);
-
-      let extractedEntries: unknown[];
-      if (mode === 'single-turn' && typeof turnIndex === 'number' && turnIndex >= 1) {
-        const single = extractSingleTurnJsonlLines(
-          session.sessionFilePath,
-          isTurnStart,
-          turnIndex
-        );
-        extractedEntries = single.entries;
-        totalTurns = single.totalTurns;
-        loadedTurns = single.entries.length > 0 ? 1 : 0;
-        hasMoreTurns = single.totalTurns > 1;
-        loadedTurnIndex = turnIndex;
-      } else {
-        const extracted = extractRecentTurnsJsonlLines(
-          session.sessionFilePath,
-          isTurnStart,
-          mode === 'full' ? 'all' : 3
-        );
-        extractedEntries = extracted.entries;
-        totalTurns = extracted.totalTurns;
-        loadedTurns = extracted.loadedTurns;
-        hasMoreTurns = extracted.hasMoreTurns;
-      }
-
-      for (const entry of extractedEntries) {
-        const evts = parseEntry(entry);
-        for (const evt of evts) {
-          parsedEvents.push(evt);
-        }
-      }
-    }
-
+  private finalizeLoadedSessionHistory(
+    session: DiscoveredSession,
+    parsed: ParsedSessionHistory,
+    mode: SessionLoadMode,
+    replayAnimated: boolean
+  ): SessionLoadResult {
+    const parsedEvents = parsed.events;
     let emitBatch: ShowCodeEventInput[];
     if (replayAnimated) {
       const trimmed = parsedEvents.length > 60 ? parsedEvents.slice(-60) : parsedEvents;
       emitBatch = trimmed.map((evt) => ({ ...evt, hydrated: false }));
     } else {
       emitBatch = parsedEvents.map((evt) => ({ ...evt, hydrated: true }));
+      if (emitBatch.length > 0) {
+        let lastStatus: AgentStatusState | null = null;
+        let lastModel: string | undefined;
+        for (const evt of emitBatch) {
+          if (evt.type === 'agent:status') {
+            lastStatus = evt.status;
+            if (evt.model) lastModel = evt.model;
+          }
+        }
+        if (lastStatus !== 'idle') {
+          emitBatch.push({
+            type: 'agent:status',
+            agent: session.agent,
+            status: 'idle',
+            message: '',
+            model: lastModel,
+            hydrated: true,
+          });
+        }
+      }
     }
 
     if (emitBatch.length > 0) {
-      this.handleIncomingEvents(emitBatch, session.agent, { skipReconcile: true });
+      this.handleIncomingEvents(emitBatch, session.agent, {
+        skipReconcile: true,
+        emitAsBatch: !replayAnimated,
+      });
     }
 
     if (session.workspacePath && existsSync(session.workspacePath) && !isUnsafeWorkspaceRoot(session.workspacePath)) {
-      this.cache.seedWorkspace(resolve(session.workspacePath), 1500);
+      const seedSeq = this.workspaceSelectSeq;
+      const respectGitignore = this.currentSettings?.codeGuard?.respectGitignore ?? true;
+      void this.cache.seedWorkspaceAsync(resolve(session.workspacePath), 1500, {
+        respectGitignore,
+        shouldCancel: () => this.workspaceSelectSeq !== seedSeq,
+      });
     }
     this.emitStatus();
 
     const result: SessionLoadResult = {
       ok: true,
-      sessionId,
+      sessionId: session.id,
       agent: session.agent,
       workspacePath: session.workspacePath,
       mode,
-      loadedTurnIndex,
-      totalTurns,
-      loadedTurns,
-      hasMoreTurns,
+      loadedTurnIndex: parsed.loadedTurnIndex,
+      totalTurns: parsed.totalTurns,
+      loadedTurns: parsed.loadedTurns,
+      hasMoreTurns: parsed.hasMoreTurns,
       eventCount: emitBatch.length,
     };
 
@@ -830,6 +816,75 @@ export class AgentOrchestrator {
       listener(result);
     }
     return result;
+  }
+
+  loadSessionHistory(
+    sessionId: string,
+    mode: SessionLoadMode = 'last-3-turns',
+    replayAnimated = false,
+    turnIndex?: number
+  ): SessionLoadResult {
+    const session = this.prepareSessionForLoad(sessionId);
+    if (!session) {
+      return {
+        ok: false,
+        sessionId,
+        mode,
+        totalTurns: 0,
+        loadedTurns: 0,
+        hasMoreTurns: false,
+        eventCount: 0,
+      };
+    }
+
+    const parsed = parseSessionHistoryEvents(
+      session,
+      this.activeWorkspace,
+      mode,
+      turnIndex,
+      this.cache
+    );
+    return this.finalizeLoadedSessionHistory(session, parsed, mode, replayAnimated);
+  }
+
+  async loadSessionHistoryAsync(
+    sessionId: string,
+    mode: SessionLoadMode = 'last-3-turns',
+    replayAnimated = false,
+    turnIndex?: number
+  ): Promise<SessionLoadResult> {
+    const session = this.prepareSessionForLoad(sessionId);
+    if (!session) {
+      return {
+        ok: false,
+        sessionId,
+        mode,
+        totalTurns: 0,
+        loadedTurns: 0,
+        hasMoreTurns: false,
+        eventCount: 0,
+      };
+    }
+
+    const seq = this.workspaceSelectSeq;
+    const parsed = await sessionWorkerClient.parseSessionHistory(
+      session,
+      this.activeWorkspace,
+      mode,
+      turnIndex
+    );
+    if (this.workspaceSelectSeq !== seq) {
+      return {
+        ok: false,
+        sessionId,
+        mode,
+        totalTurns: 0,
+        loadedTurns: 0,
+        hasMoreTurns: false,
+        eventCount: 0,
+      };
+    }
+    return this.finalizeLoadedSessionHistory(session, parsed, mode, replayAnimated);
   }
 
   selectSession(sessionId: string | null): void {
@@ -861,7 +916,12 @@ export class AgentOrchestrator {
     this.pinMatchingAdapter(session, true);
 
     if (session.workspacePath && existsSync(session.workspacePath) && !isUnsafeWorkspaceRoot(session.workspacePath)) {
-      this.cache.seedWorkspace(resolve(session.workspacePath), 1500);
+      const seedSeq = this.workspaceSelectSeq;
+      const respectGitignore = this.currentSettings?.codeGuard?.respectGitignore ?? true;
+      void this.cache.seedWorkspaceAsync(resolve(session.workspacePath), 1500, {
+        respectGitignore,
+        shouldCancel: () => this.workspaceSelectSeq !== seedSeq,
+      });
     }
     this.emitStatus();
   }
@@ -881,8 +941,10 @@ export class AgentOrchestrator {
       this.pinnedSessionId = null;
       this.pinMatchingAdapter(null, false);
     }
+    const seq = ++this.workspaceSelectSeq;
     const normalized = resolve(folderPath);
     this.activeWorkspace = normalized;
+    this.activeAgentBusyInCurrentWorkspace = false;
     this.status.activeWorkspace = normalized;
     if (agentHint && agentHint !== 'universal-fs') {
       this.activeAgent = agentHint;
@@ -891,25 +953,22 @@ export class AgentOrchestrator {
       this.activeAgent = null;
     }
 
+    const respectGitignore = this.currentSettings?.codeGuard?.respectGitignore ?? true;
     if (!options?.preserveCache) {
       this.cache.clear();
     }
-    if (!options?.skipSeed) {
-      this.cache.seedWorkspace(normalized, 1500);
-    }
 
-    const files = scanWorkspaceTree(normalized);
     const agent =
       agentHint ??
       (this.currentSettings?.connectionMode === 'manual'
         ? this.currentSettings.manualAgent
         : 'universal-fs');
 
+    // Emit workspace switch immediately (<15ms) without blocking on disk tree traversal
     eventBus.emitEvent({
       type: 'workspace:detected',
       agent,
       workspacePath: normalized,
-      files,
     });
 
     if (this.universalFsAdapter) {
@@ -917,12 +976,32 @@ export class AgentOrchestrator {
     }
     this.emitStatus();
 
+    // Populate sidebar file tree in background Worker thread
+    void analysisWorkerClient.scanTree(normalized, respectGitignore).then((files) => {
+      if (this.workspaceSelectSeq !== seq) return;
+      eventBus.emitEvent({
+        type: 'workspace:detected',
+        agent: this.activeAgent ?? agent,
+        workspacePath: normalized,
+        files,
+      });
+    });
+
+    // Warm snapshot cache asynchronously without blocking the main thread
+    if (!options?.skipSeed) {
+      void this.cache.seedWorkspaceAsync(normalized, 1500, {
+        respectGitignore,
+        shouldCancel: () => this.workspaceSelectSeq !== seq,
+      });
+    }
+
     const behavior = this.currentSettings?.folderOpenSessionBehavior ?? 'auto-load-latest';
     if (options?.autoLoadSession && behavior === 'auto-load-latest') {
-      const wsSessions = this.listWorkspaceSessions(normalized);
-      if (wsSessions.length > 0) {
-        this.loadSessionHistory(wsSessions[0].id, 'last-3-turns', false);
-      }
+      void (async () => {
+        const wsSessions = await this.listWorkspaceSessionsAsync(normalized);
+        if (this.workspaceSelectSeq !== seq || wsSessions.length === 0) return;
+        await this.loadSessionHistoryAsync(wsSessions[0]!.id, 'last-3-turns', false);
+      })();
     }
   }
 
@@ -943,6 +1022,10 @@ export class AgentOrchestrator {
 
   stopAll(): void {
     this.localRecorder.flushAll();
+    if (this.discoveryDebounceTimer) {
+      clearTimeout(this.discoveryDebounceTimer);
+      this.discoveryDebounceTimer = null;
+    }
     if (this.discoveryTimer) {
       clearInterval(this.discoveryTimer);
       this.discoveryTimer = null;
@@ -970,6 +1053,7 @@ export class AgentOrchestrator {
     this.universalFsAdapter = null;
     this.localServer?.stop();
     this.localServer = null;
+    this.activeAgentBusyInCurrentWorkspace = false;
     this.status = {
       antigravity: 'off',
       claudeCode: 'off',
@@ -1249,7 +1333,7 @@ export class AgentOrchestrator {
   private handleIncomingEvents(
     events: ShowCodeEventInput[],
     source: string,
-    options?: { skipReconcile?: boolean }
+    options?: { skipReconcile?: boolean; emitAsBatch?: boolean }
   ): void {
     const mode = this.currentSettings?.connectionMode ?? 'auto';
     const isolationMode = this.currentSettings?.sessionIsolationMode ?? 'by-project';
@@ -1258,8 +1342,24 @@ export class AgentOrchestrator {
           this.discoveredSessions.find((s) => s.id === this.pinnedSessionId)?.agent ??
           null)
       : null;
+    const batchToEmit: ShowCodeEventInput[] = [];
 
-    for (const evt of events) {
+    for (let idx = 0; idx < events.length; idx += 1) {
+      const rawEvt = events[idx]!;
+      let inheritedWs: string | undefined;
+      if (rawEvt.type === 'agent:status' && !rawEvt.workspacePath && rawEvt.status !== 'idle') {
+        for (let look = idx + 1; look < events.length; look += 1) {
+          const nextEvt = events[look]!;
+          if (nextEvt.agent !== rawEvt.agent) continue;
+          if (nextEvt.type === 'turn:start' || nextEvt.type === 'agent:status') break;
+          const inferredWs = this.resolveEventWorkspace(nextEvt);
+          if (inferredWs) {
+            inheritedWs = inferredWs;
+            break;
+          }
+        }
+      }
+      const evt = inheritedWs ? { ...rawEvt, workspacePath: inheritedWs } : rawEvt;
       if (evt.type === 'workspace:detected') {
         if (
           !evt.workspacePath ||
@@ -1347,6 +1447,23 @@ export class AgentOrchestrator {
         }
       } else {
         if (eventWs && !this.isSameWorkspace(eventWs, this.activeWorkspace)) {
+          if (evt.type === 'agent:status' && evt.status === 'idle') {
+            if (evt.agent === this.activeAgent && this.activeAgentBusyInCurrentWorkspace) {
+              this.activeAgentBusyInCurrentWorkspace = false;
+              eventBus.emitEvent({
+                type: 'agent:status',
+                agent: evt.agent,
+                status: 'idle',
+                message: '',
+                model: evt.model,
+                workspacePath: this.activeWorkspace,
+              });
+            }
+            continue;
+          }
+          if (evt.type === 'agent:status' && evt.status === 'reading' && evt.agent === this.activeAgent) {
+            continue;
+          }
           if (!evt.hydrated && source !== 'universal-fs' && evt.agent !== 'universal-fs') {
             const isReadOnlyFile =
               'filePath' in evt &&
@@ -1446,10 +1563,21 @@ export class AgentOrchestrator {
         ...evt,
         workspacePath: safeWs,
       };
+      if (resolvedEvent.type === 'agent:status') {
+        this.activeAgentBusyInCurrentWorkspace = resolvedEvent.status !== 'idle';
+      }
       if (!resolvedEvent.hydrated && (resolvedEvent.agent === 'vscode' || resolvedEvent.agent === 'universal-fs')) {
         this.localRecorder.recordEvents([resolvedEvent]);
       }
-      eventBus.emitEvent(resolvedEvent);
+      if (options?.emitAsBatch) {
+        batchToEmit.push(resolvedEvent);
+      } else {
+        eventBus.emitEvent(resolvedEvent);
+      }
+    }
+
+    if (options?.emitAsBatch && batchToEmit.length > 0) {
+      eventBus.emitEventsBatch(batchToEmit);
     }
   }
 }

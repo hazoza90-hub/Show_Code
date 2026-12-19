@@ -205,4 +205,94 @@ describe('Phase 17: Code Guard Static Engine, Project Rules & Verification Promp
     assert.match(promptAr, /ناقشني فيها/);
     assert.match(promptAr, /src\/demo\.ts:1/);
   });
+
+  it('produces zero false positives on regex literals, template strings, nested objects/JSX, demo paths, scripts, and release folders', () => {
+    const cleanCode = [
+      'const pat1 = /dangerouslySetInnerHTML/;',
+      'const pat2 = /@ts-ignore\\b/;',
+      'const msg = "Avoid eval() and @ts-ignore in production";',
+      'const sampleDemoPath = "C:\\\\Users\\\\dev\\\\Projects\\\\demo";',
+      'const psBootstrap = `',
+      '  try { CloseHandle(); } catch {}',
+      '`;',
+      'export function renderNestedUi() {',
+      '  const cfg = { a: { b: { c: { d: { e: { f: { g: 1 } } } } } } };',
+      '  return <div style={{ color: cfg.a ? "red" : "blue" }}>ok</div>;',
+      '}',
+    ].join('\n');
+
+    const fpIssues = auditSingleFileContent(
+      'C:\\proj\\src\\clean.tsx',
+      'src/clean.tsx',
+      cleanCode,
+      DEFAULT_SETTINGS.codeGuard
+    );
+    assert.equal(fpIssues.length, 0);
+
+    // Confirm real 6-level if nesting inside a function STILL fires once cleanly
+    const realDeep = [
+      'export function deepIfs(a: boolean) {',
+      '  if (a) {',
+      '    if (a) {',
+      '      if (a) {',
+      '        if (a) {',
+      '          if (a) {',
+      '            if (a) {',
+      '              return 1;',
+      '            }',
+      '          }',
+      '        }',
+      '      }',
+      '    }',
+      '  }',
+      '}',
+    ].join('\n');
+    const deepIssues = auditSingleFileContent(
+      'C:\\proj\\src\\deep.ts',
+      'src/deep.ts',
+      realDeep,
+      DEFAULT_SETTINGS.codeGuard
+    );
+    assert.equal(
+      deepIssues.filter((i) => i.ruleId === 'max-nesting-depth').length,
+      1
+    );
+
+    // Confirm release/ artifacts are ignored and scripts/ files are not marked orphan-file
+    const ws = mkdtempSync(join(tmpdir(), 'showcode-cg-fp-'));
+    try {
+      mkdirSync(join(ws, 'release'), { recursive: true });
+      mkdirSync(join(ws, 'scripts'), { recursive: true });
+      mkdirSync(join(ws, 'src'), { recursive: true });
+      writeFileSync(join(ws, '.gitignore'), 'node_modules\n', 'utf-8');
+      writeFileSync(join(ws, 'README.md'), '# Demo\n', 'utf-8');
+      writeFileSync(
+        join(ws, 'release', 'builder-debug.yml'),
+        'script: "C:\\\\Users\\\\actualperson\\\\dist"\n',
+        'utf-8'
+      );
+      writeFileSync(join(ws, 'scripts', 'tool.mjs'), 'export const t = 1;\n', 'utf-8');
+      for (let i = 0; i < 6; i += 1) {
+        writeFileSync(
+          join(ws, 'src', `m${i}.ts`),
+          i === 0 ? "import './m1';\nexport const x = 0;\n" : `export const v${i} = ${i};\n`,
+          'utf-8'
+        );
+      }
+      const rep = auditWorkspaceCodeGuard(ws, DEFAULT_SETTINGS.codeGuard);
+      assert.ok(rep);
+      assert.equal(
+        rep.issues.some((i) => i.relativePath.includes('builder-debug.yml')),
+        false
+      );
+      assert.equal(
+        rep.issues.some(
+          (i) => i.ruleId === 'orphan-file' && i.relativePath.includes('scripts/tool.mjs')
+        ),
+        false
+      );
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });

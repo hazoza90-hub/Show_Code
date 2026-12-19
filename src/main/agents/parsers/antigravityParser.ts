@@ -2,7 +2,9 @@ import type { ShowCodeEventInput } from '../../../shared/types/events.ts';
 import {
   countLineDiff,
   languageFor,
+  resolveSafeWorkspaceDir,
   resolveToolPath,
+  resolveWorkspaceForFile,
   shouldIgnoreToolFile,
   type ParserHelpers,
 } from './parserContext.ts';
@@ -170,16 +172,20 @@ export function parseAntigravityLine(
         const startLine = Number(args.StartLine ?? 1) || 1;
         const endLine = Number(args.EndLine ?? lineCount) || lineCount;
 
+        const fileWorkspace = resolveWorkspaceForFile(filePath);
+
         events.push({
           type: 'agent:status',
           agent: 'antigravity',
           status: 'reading',
           model,
+          workspacePath: fileWorkspace,
           message: `Reading ${filePath.split(/[/\\]/).pop()}`,
         });
         events.push({
           type: 'file:open',
           agent: 'antigravity',
+          workspacePath: fileWorkspace,
           filePath,
           content: diskText,
           language: languageFor(filePath),
@@ -189,6 +195,7 @@ export function parseAntigravityLine(
         events.push({
           type: 'file:read',
           agent: 'antigravity',
+          workspacePath: fileWorkspace,
           filePath,
           content: diskText,
           lineStart: startLine,
@@ -215,11 +222,14 @@ export function parseAntigravityLine(
 
         helpers.cache.set(filePath, newContent);
 
+        const fileWorkspace = resolveWorkspaceForFile(filePath);
+
         events.push({
           type: 'agent:status',
           agent: 'antigravity',
           status: 'editing',
           model,
+          workspacePath: fileWorkspace,
           message: `${prevCached !== undefined && overwrite ? 'Rewriting' : 'Creating'} ${filePath.split(/[/\\]/).pop()}`,
         });
 
@@ -228,6 +238,7 @@ export function parseAntigravityLine(
           events.push({
             type: 'file:edit:apply',
             agent: 'antigravity',
+            workspacePath: fileWorkspace,
             filePath,
             oldContent: prevCached,
             newContent,
@@ -238,6 +249,7 @@ export function parseAntigravityLine(
           events.push({
             type: 'file:create',
             agent: 'antigravity',
+            workspacePath: fileWorkspace,
             filePath,
             content: newContent,
             language: languageFor(filePath),
@@ -325,17 +337,21 @@ export function parseAntigravityLine(
         if (!oldContent && !newContent) continue;
         helpers.cache.set(filePath, newContent);
 
+        const fileWorkspace = resolveWorkspaceForFile(filePath);
+
         events.push({
           type: 'agent:status',
           agent: 'antigravity',
           status: 'editing',
           model,
+          workspacePath: fileWorkspace,
           message: `Editing ${filePath.split(/[/\\]/).pop()}`,
         });
 
         events.push({
           type: 'file:open',
           agent: 'antigravity',
+          workspacePath: fileWorkspace,
           filePath,
           content: oldContent,
           language: languageFor(filePath),
@@ -347,6 +363,7 @@ export function parseAntigravityLine(
           events.push({
             type: 'file:edit:apply',
             agent: 'antigravity',
+            workspacePath: fileWorkspace,
             filePath,
             oldContent,
             newContent,
@@ -362,18 +379,22 @@ export function parseAntigravityLine(
         if (!command) continue;
         const summary = String(args.toolSummary ?? command);
         const sessionId = `ag_${rec.step_index ?? Date.now()}`;
+        const cmdCwd = typeof args.Cwd === 'string' ? args.Cwd : undefined;
+        const cmdWorkspace = resolveSafeWorkspaceDir(cmdCwd);
         events.push({
           type: 'agent:status',
           agent: 'antigravity',
           status: 'running',
           model,
+          workspacePath: cmdWorkspace,
           message: summary,
         });
         events.push({
           type: 'terminal:run',
           agent: 'antigravity',
+          workspacePath: cmdWorkspace,
           command,
-          cwd: typeof args.Cwd === 'string' ? args.Cwd : undefined,
+          cwd: cmdCwd,
           sessionId,
         });
         continue;
